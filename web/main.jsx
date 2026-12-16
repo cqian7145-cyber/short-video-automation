@@ -104,6 +104,19 @@ function Studio(){
   await api('p/'+pid+'/jobs/'+id+'/'+action,{})
   await poll(pid)
  }
+ async function settleJob(id){
+  const entry=prompt('填写在 Flow 账单中核对的实际扣费。没有扣费时填 0。')
+  if(entry===null)return
+  if(!/^\d{1,7}$/.test(entry.trim()))throw Error('请输入非负整数积分')
+  const note=prompt('填写账单核对依据')
+  if(note===null)return
+  await api('p/'+pid+'/jobs/'+id+'/settlement',{charged:Number(entry),note})
+  await poll(pid)
+ }
+ async function restoreJob(id){
+  await api('p/'+pid+'/jobs/'+id+'/recover-local',{})
+  await poll(pid)
+ }
  const toast=error&&<div className="toast">{error}<button onClick={()=>warn('')}><X/></button></div>
  if(!d||!system)return <main>映序 · 正在打开本地项目…{toast}</main>
  const Page=pages[tab][1]
@@ -112,14 +125,19 @@ function Studio(){
  return <>
  <header><div className="brand"><Clapperboard/>映序</div><button className="bare" onClick={()=>go('项目')}>{d.title}</button><small>{state}</small><div className="grow"/>
  <button className="bare" onClick={()=>go('设置')}>Flow · {system.flow.status}　{system.flow.balance??'—'} 积分</button>
- <small>预算 {activity.reserved} / {d.budget}</small><button className="primary" onClick={()=>go('交付')}><Download/>导出</button></header>
+ <small>预算占用 {activity.reserved} / {d.budget}</small><button className="primary" onClick={()=>go('交付')}><Download/>导出</button></header>
  <main><nav>{Object.entries(pages).map(([name,[Icon]])=><button className={name===tab?'current':''} key={name} onClick={()=>go(name)}><Icon/>{name}</button>)}</nav>
  <Page key={pid+tab} {...p}/>{['导演台','分镜'].includes(tab)&&<Inspector key={sel} {...p}/>}</main>
- <footer onClick={()=>dock(!panel)}><Activity/>任务队列　{jobs.length}　·　{jobs[0]?.state||'空闲'} <div className="grow"/>{busy?'正在检查…':''} {(!system.ffmpeg||!system.ffprobe)&&'需要配置 FFmpeg / FFprobe'}　{d.aspect}　{d.fps} fps　{panel?'收起 ↓':'展开 ↑'}</footer>
+ <footer onClick={()=>dock(!panel)}><Activity/>任务队列　{jobs.length}　·　{jobs[0]?.state||'空闲'} <div className="grow"/>{system.worker===false?'后台队列未就绪　':''}{busy?'正在检查…':''} {(!system.ffmpeg||!system.ffprobe)&&'需要配置 FFmpeg / FFprobe'}　{d.aspect}　{d.fps} fps　{panel?'收起 ↓':'展开 ↑'}</footer>
  {panel&&<div className="dock"><div className="line"><h3>任务与运行记录</h3><button onClick={()=>dock(false)}><X/></button></div>
  {jobs.map(j=><div key={j.id} className="bar job"><small>{new Date(j.created*1000).toLocaleTimeString()}</small><b>{j.kind}　{j.payload.code}</b><span className={j.state}>{j.state}</span>{j.note}
  {['queued','checking','running'].includes(j.state)&&<button onClick={()=>control(j.id,'cancel')}>取消</button>}
  {j.state==='needs_reconcile'&&<><strong>请先核对 Flow 媒体和账单，勿重复提交</strong><button onClick={()=>control(j.id,'clear')}>确认未扣费</button><button onClick={()=>control(j.id,'account')}>保留预算占用</button></>}
+ {j.billing?.state==='unknown'&&['succeeded','needs_reconcile','accounted'].includes(j.state)&&
+   <button onClick={()=>settleJob(j.id)}>登记实际扣费</button>}
+ {j.billing?.state==='settled'&&<small>人工核对 {j.billing.charged} 积分</small>}
+ {['needs_reconcile','accounted'].includes(j.state)&&j.result.outcome==='completed'&&
+   <button onClick={()=>restoreJob(j.id)}>恢复本地素材</button>}
  {j.result.asset&&<button onClick={()=>{if(j.payload.shot)select(j.payload.shot);go(j.kind==='export'?'交付':['flow_image','extract'].includes(j.kind)?'资产':'选片');dock(false)}}>查看结果</button>}
  <details><summary>记录</summary><pre>{JSON.stringify(j,null,2)}</pre></details></div>)}
  <details><summary>本地审计事件</summary>{activity.events.map((x,i)=><p key={i}>{new Date(x.ts*1000).toLocaleString()}　{x.action}　{x.detail}</p>)}</details></div>}

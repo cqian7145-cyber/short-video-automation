@@ -2,7 +2,7 @@ import {test,expect} from '@playwright/test'
 
 test('导演台可保存镜头修改并完成模拟剪辑',async ({page})=>{
  test.setTimeout(120_000)
- await page.goto('http://127.0.0.1:8000')
+ await page.goto('/')
  await expect(page.getByText('临江仙 · 晏几道',{exact:true}).first()).toBeVisible()
  await page.getByRole('button',{name:'分镜',exact:true}).click()
  await page.getByRole('textbox',{name:'节点名'}).fill('月夜楼台 · 验收')

@@ -46,23 +46,117 @@ def db(write=False):
         conn.close()
 
 
+JOB_TRANSITIONS = {
+    "queued": {"checking", "running", "cancelled"},
+    "checking": {"running", "stopping", "failed", "cancelled"},
+    "running": {"stopping", "succeeded", "failed", "needs_reconcile"},
+    "stopping": {"cancelled", "failed", "needs_reconcile"},
+    "needs_reconcile": {"cleared", "accounted", "succeeded"},
+    "accounted": {"succeeded"},
+}
+
+
 def init():
     ROOT.mkdir(exist_ok=True, parents=True)
     with db() as c:
         c.execute("PRAGMA journal_mode=WAL")
-        check(c.execute("PRAGMA user_version").fetchone()[0] <= 1, "数据版本较新")
-        c.executescript((BASE / "001.sql").read_text(encoding="utf8"))
-
-
-def recover():
     with db(True) as c:
-        c.execute("""UPDATE jobs SET state=CASE
-            WHEN kind LIKE 'flow_%' AND state IN ('running','stopping') THEN 'needs_reconcile'
-            WHEN kind LIKE 'flow_%' OR state='stopping' THEN 'cancelled'
-            ELSE 'failed' END, note='服务重启，未自动重试', updated=?
-            WHERE state IN ('running','stopping','checking') OR
-            (state='queued' AND kind LIKE 'flow_%')""", (time.time(),))
-        c.execute("DELETE FROM tickets")
+        version = c.execute("PRAGMA user_version").fetchone()[0]
+        check(version <= 2, "数据版本较新")
+        if version == 0:
+            # These schema files contain only plain DDL and the version PRAGMA.
+            for statement in (BASE / "001.sql").read_text(encoding="utf8").split(";"):
+                if statement.strip():
+                    c.execute(statement)
+            version = 1
+        if version == 1:
+            c.execute((BASE / "002_credit_ledger.sql").read_text(encoding="utf8"))
+            for job in c.execute("SELECT id,state,payload,result FROM jobs WHERE kind='flow_video'"):
+                payload = json.loads(job["payload"])
+                receipt = json.loads(job["result"])
+                cap = payload["cap"]
+                state = job["state"]
+                if state in {"failed", "cancelled", "cleared"}:
+                    billing = "released"
+                elif state in {"queued", "checking"}:
+                    billing = "reserved"
+                else:
+                    billing = "unknown"
+                c.execute(
+                    """INSERT INTO credit_ledger
+                       (job_id,cap,state,quoted,reported,updated) VALUES(?,?,?,?,?,?)""",
+                    (job["id"], cap, billing, credit_value(receipt.get("quoted")),
+                     credit_value(receipt.get("charged")), time.time()),
+                )
+            c.execute("PRAGMA user_version=2")
+
+
+def credit_value(value):
+    if type(value) is int and 0 <= value <= 2**63 - 1:
+        return value
+    return None
+
+
+def merge_receipt(c, jid, evidence):
+    current = one(c, "SELECT result FROM jobs WHERE id=?", jid)
+    result = json.loads(current["result"])
+    result.update(evidence)
+    c.execute("UPDATE jobs SET result=?,updated=? WHERE id=?", (dump(result), time.time(), jid))
+    c.execute(
+        """UPDATE credit_ledger SET quoted=COALESCE(?,quoted),
+           reported=COALESCE(?,reported),updated=? WHERE job_id=?""",
+        (credit_value(evidence.get("quoted")), credit_value(evidence.get("charged")), time.time(), jid),
+    )
+    return result
+
+
+def transition(c, jid, state, note="", result=None):
+    job = one(c, "SELECT pid,state FROM jobs WHERE id=?", jid)
+    check(state in JOB_TRANSITIONS.get(job["state"], ()), "不允许该任务状态转换")
+    if result is not None:
+        merge_receipt(c, jid, result)
+    c.execute("UPDATE jobs SET state=?,note=?,updated=? WHERE id=?", (state, note, time.time(), jid))
+    billing = {
+        "cancelled": "released", "failed": "released",
+        "needs_reconcile": "unknown", "succeeded": "unknown", "accounted": "unknown",
+    }.get(state)
+    if billing:
+        c.execute("UPDATE credit_ledger SET state=?,updated=? WHERE job_id=? AND state!='settled'",
+                  (billing, time.time(), jid))
+    event(c, job["pid"], state, jid)
+
+
+def settle(c, jid, charged, note):
+    amount = credit_value(charged)
+    check(amount is not None, "请输入已核实的非负积分数")
+    row = one(c, """SELECT l.state,j.pid,j.state AS job_state FROM credit_ledger l
+                     JOIN jobs j ON j.id=l.job_id WHERE l.job_id=?""", jid)
+    check(row["state"] == "unknown", "费用不在待结算状态")
+    check(row["job_state"] in {"succeeded", "needs_reconcile", "accounted"}, "任务尚未进入可结算状态")
+    if row["job_state"] == "needs_reconcile":
+        transition(c, jid, "cleared" if amount == 0 else "accounted", "人工核对，未重新提交")
+    c.execute("""UPDATE credit_ledger SET state='settled', charged=?,
+                 settlement_note=?, settled_at=?, updated=? WHERE job_id=?""",
+              (amount, note, time.time(), time.time(), jid))
+    event(c, row["pid"], "人工费用结算", jid)
+
+
+def recover(startup=True):
+    with db(True) as c:
+        for job in c.execute("SELECT id,kind,state FROM jobs WHERE state IN ('queued','checking','running','stopping')").fetchall():
+            real = job["kind"].startswith("flow_")
+            state = job["state"]
+            if state in {"running", "stopping"} and real:
+                next_state = "needs_reconcile"
+            elif state == "stopping" or (startup and real and state == "queued"):
+                next_state = "cancelled"
+            elif state in {"running", "checking"}:
+                next_state = "failed"
+            else:
+                continue
+            transition(c, job["id"], next_state, "服务中断，未自动重试")
+        if startup:
+            c.execute("DELETE FROM tickets")
 
 
 def one(c, sql, *args):
@@ -91,9 +185,12 @@ def event(c, pid, action, detail):
 
 
 def reserved(c, pid):
-    return sum(json.loads(r[0])["cap"] for r in c.execute(
-        """SELECT payload FROM jobs WHERE pid=? AND kind='flow_video'
-        AND state NOT IN ('cancelled','failed','cleared')""", (pid,)))
+    # This value is the budget already committed, including manual settlements.
+    return c.execute(
+        """SELECT COALESCE(SUM(CASE l.state WHEN 'settled' THEN l.charged
+                         WHEN 'released' THEN 0 ELSE l.cap END),0)
+           FROM credit_ledger l JOIN jobs j ON j.id=l.job_id WHERE j.pid=?""", (pid,),
+    ).fetchone()[0]
 
 
 def queue(c, pid, kind, payload, jid=None):
@@ -101,5 +198,10 @@ def queue(c, pid, kind, payload, jid=None):
     now = time.time()
     c.execute("INSERT INTO jobs(id,pid,kind,state,payload,created,updated) VALUES(?,?,?,'queued',?,?,?)",
               (jid, pid, kind, dump(payload), now, now))
+    if kind == "flow_video":
+        cap = credit_value(payload.get("cap"))
+        check(cap is not None, "缺少有效的积分上限")
+        c.execute("INSERT INTO credit_ledger(job_id,cap,state,updated) VALUES(?,?,'reserved',?)",
+                  (jid, cap, now))
     event(c, pid, kind, jid)
     return {"id": jid}

@@ -65,3 +65,18 @@ jobs:
             .\stop.ps1
           }
           if (Test-Path -LiteralPath 'studio.pid') { throw 'PID file leaked after stop.' }
+  lock-candidates:
+    if: github.ref_name == 'stability-v1-1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: astral-sh/setup-uv@v6
+      - run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+      - run: uv pip compile --universal --python-version 3.12 --output-file requirements.lock requirements.txt
+      - name: Print public dependency lockfiles for review
+        run: |
+          python3 -c 'import base64,pathlib,textwrap; [(print("LOCKBEGIN "+name), print("\n".join("LOCK:" + line for line in textwrap.wrap(base64.b64encode(pathlib.Path(name).read_bytes()).decode(), 800))), print("LOCKEND "+name)) for name in ("package-lock.json", "requirements.lock")]'

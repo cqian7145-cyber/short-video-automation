@@ -6,12 +6,15 @@ import re
 import shutil
 import subprocess
 import threading
+from contextlib import contextmanager
 import time
 from pathlib import Path
 
-from .db import asset, check, path, reserved, dump
+from .db import asset, check, path, reserved
+from .processes import run_child
 
 LOCK = threading.Lock()
+LOCK_PATH = Path.home() / "FilmStudio" / ".flow-process.lock"
 PROFILE = os.getenv("FLOW_PROFILE","").strip()
 ENABLED = os.getenv("ALLOW_FLOW") == "1"
 HOME = Path("D:/AI-Tools/gflow-cli")
@@ -22,13 +25,34 @@ SAFE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,95}$")
 CACHE = {"status":"检测中","models":[],"balance":None,"modes":[],"enabled":ENABLED}
 
 
+@contextmanager
+def claim_cli():
+    """Serialize Flow CLI calls across workspaces belonging to this OS account."""
+    check(LOCK.acquire(blocking=False), "Flow CLI 正在处理其他任务")
+    try:
+        LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with LOCK_PATH.open("a+b") as lock:
+            lock.seek(0)
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise ValueError("此系统账户下已有工作台在使用 Flow CLI") from exc
+            yield
+    finally:
+        LOCK.release()
+
+
 def call(*args):
     try:
-        r = subprocess.run([BIN,*args],capture_output=True,encoding="utf8",errors="replace",
-                           timeout=12,stdin=subprocess.DEVNULL)
-        if not r.returncode:
-            return re.sub(r"\x1b\[[0-9;]*m","",r.stdout)
-    except (OSError,subprocess.TimeoutExpired):
+        result = run_child([BIN, *args], timeout=12)
+        if result.exit_code == 0 and not result.truncated:
+            return re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+    except (OSError, TimeoutError, subprocess.TimeoutExpired):
         pass
     return ""
 
@@ -60,19 +84,24 @@ def has(help_text, flag):
     return bool(re.search(r"(?<![\w-])"+re.escape(flag)+r"(?![\w-])",help_text))
 
 
-def inspect_cli():
+def inspect_cli(tick=lambda: None):
     global CACHE
+
+    def probe(*args):
+        tick()
+        return call(*args)
+
     data = dict(status="未发现 CLI",models=[],balance=None,modes=[],enabled=ENABLED,
                 profile=PROFILE or "CLI 默认",version=None,host=None,checked=time.time(),commands=[])
     if BIN:
-        top = call("--help")
-        version = call("--version")
+        top = probe("--help")
+        version = probe("--version")
         match = re.search(r"\d+\.\d+(?:\.\d+)?",version)
         data["version"] = match[0] if match else None
         if has(top,"--json"):
-            call("--help","--json")
+            probe("--help","--json")
         def read(*parts):
-            h = call(*parts,"--help")
+            h = probe(*parts,"--help")
             if not has(h,"--json"):
                 return {}
             opts = ["--json"]
@@ -80,7 +109,7 @@ def inspect_cli():
                 if not has(h,"--profile"):
                     return {}
                 opts += ["--profile",PROFILE]
-            return decode(call(*parts,*opts))
+            return decode(probe(*parts,*opts))
         auth = read("auth","status")
         credits = read("credits","user")
         models = read("models","list")
@@ -93,10 +122,10 @@ def inspect_cli():
         data["models"] = sorted(set(v for v in items(models,("alias","id","key","model","name"))
                                     if isinstance(v,str) and SAFE.fullmatch(v)))
         for family in ("image","video","movie","character"):
-            if family in top and call(family,"--help"):
+            if family in top and probe(family,"--help"):
                 data["commands"].append(family)
         for mode in ("t2i","t2v","i2v"):
-            h = call("image" if mode=="t2i" else "video",mode,"--help")
+            h = probe("image" if mode=="t2i" else "video",mode,"--help")
             flags = ["--project","--aspect","--model","--json"]
             if PROFILE:
                 flags.append("--profile")
@@ -112,7 +141,9 @@ def inspect_cli():
 
 
 def refresh():
-    with LOCK:
+    if not BIN:
+        return inspect_cli()
+    with claim_cli():
         return inspect_cli()
 
 

@@ -1,24 +1,99 @@
 import json
-import subprocess
+import logging
 import threading
 import time
 
 from . import flow, media
-from .db import db, path, check, one, dump, event, project
+from .db import db, path, check, one, project, transition, recover, merge_receipt, credit_value
+from .processes import ChildCancelled, run_child
 
 STOP = threading.Event()
+PROGRESS_LOCK = threading.Lock()
+PROGRESS = {}
+LOG = logging.getLogger(__name__)
+MAX_HEARTBEAT_AGE = 90
+
+
+def heartbeat(phase, error=None):
+    with PROGRESS_LOCK:
+        PROGRESS.update(phase=phase, monotonic=time.monotonic(),
+                        heartbeat_at=time.time(), error=error)
+
+
+def health(thread):
+    with PROGRESS_LOCK:
+        data = PROGRESS.copy()
+    age = time.monotonic() - data.pop("monotonic") if "monotonic" in data else None
+    alive = bool(thread and thread.is_alive() and not STOP.is_set())
+    return dict(**data, alive=alive, heartbeat_age=age,
+                healthy=alive and age is not None and age < MAX_HEARTBEAT_AGE and not data.get("error"))
 
 
 def status(jid):
     with db() as c:
-        return one(c,"SELECT state FROM jobs WHERE id=?",jid)["state"]
+        return one(c, "SELECT state FROM jobs WHERE id=?", jid)["state"]
 
 
-def finish(c,jid,state,note="",result=None):
-    job = one(c,"SELECT pid,state FROM jobs WHERE id=?",jid)
-    c.execute("UPDATE jobs SET state=?,note=?,result=?,updated=? WHERE id=?",
-              (state,note,dump(result or {}),time.time(),jid))
-    event(c,job["pid"],state,jid)
+def select_download(folder, kind):
+    files = [
+        file for file in folder.rglob("*")
+        if file.suffix.lower() in media.SUFFIXES[kind]
+        and file.is_file() and file.resolve().is_relative_to(folder)
+    ]
+    check(len(files) == 1, "未找到唯一下载文件")
+    return files[0].resolve()
+
+
+def record_cli_response(jid, response):
+    """Store minimal provider evidence before touching the downloaded file."""
+    reply = {} if response.truncated else flow.decode(response.stdout)
+    media_id = flow.first(reply, ("media_id", "mediaId"),
+                         lambda v: isinstance(v, str) and flow.SAFE.fullmatch(v))
+    quoted = flow.first(reply, ("credits_quoted", "quoted_credits"),
+                        lambda v: credit_value(v) is not None)
+    charged = flow.first(reply, ("credits_charged", "charged_credits"),
+                         lambda v: credit_value(v) is not None)
+    uncertain = any(flow.items(reply, ("error",))) or any(
+        value in ("maybe", "unconfirmed", "failed", "pending")
+        for value in flow.items(reply, ("charged", "status", "state"))
+    )
+    if response.exit_code:
+        outcome = "cli_exit"
+    elif not isinstance(reply, (dict, list)) or not reply:
+        outcome = "invalid_response"
+    elif uncertain:
+        outcome = "unconfirmed"
+    else:
+        outcome = "completed"
+    with db(True) as c:
+        merge_receipt(c, jid, dict(outcome=outcome, exit_code=response.exit_code,
+                                  media_id=media_id, quoted=quoted, charged=charged))
+    check(outcome == "completed", {
+        "cli_exit": "CLI 返回错误，生成与费用待核对",
+        "invalid_response": "CLI 没有返回可识别的 JSON，生成与费用待核对",
+        "unconfirmed": "CLI 返回的生成结果未确认",
+        "completed": "",
+    }[outcome])
+
+
+def register_download(c, pid, jid, kind, payload, file):
+    typ = "video" if kind in {"flow_video", "mock"} else ("export" if kind == "export" else "image")
+    aid = media.register(c, pid, file, kind + " · " + payload.get("code", jid[:8]),
+                         typ, payload.get("shot"), jid)
+    return aid
+
+
+def recover_download(c, pid, jid):
+    row = one(c, "SELECT * FROM jobs WHERE id=? AND pid=?", jid, pid)
+    check(row["state"] in {"needs_reconcile", "accounted"} and row["kind"] in {"flow_video", "flow_image"},
+          "此任务没有待恢复的 Flow 素材")
+    receipt = json.loads(row["result"])
+    check(receipt.get("outcome") == "completed", "没有已保存的 CLI 完成凭证，请到 Flow 手动核对并导入")
+    kind = row["kind"]
+    file = select_download(path(pid, "jobs", jid), "video" if kind == "flow_video" else "image")
+    aid = register_download(c, pid, jid, kind, json.loads(row["payload"]), file)
+    transition(c, jid, "succeeded", "已重新登记本地素材；保留费用记录", {"asset": aid})
+    return aid
 
 
 def work():
@@ -26,80 +101,91 @@ def work():
         row = c.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY created LIMIT 1").fetchone()
         if not row:
             return False
-        jid,pid,kind = row["id"],row["pid"],row["kind"]
-        p = json.loads(row["payload"])
+        jid, pid, kind = row["id"], row["pid"], row["kind"]
+        payload = json.loads(row["payload"])
         real = kind.startswith("flow_")
-        finish(c,jid,"checking" if real else "running")
-    submitted = False
+        transition(c, jid, "checking" if real else "running")
+
+    started = False
     result = {}
-    def run(args):
-        check(not STOP.is_set() and status(jid)=="running","任务中止")
-        with subprocess.Popen(args,cwd=folder,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE) as proc:
-            end = time.monotonic()+1800
-            while True:
-                try:
-                    out,err = proc.communicate(timeout=0.5)
-                    break
-                except subprocess.TimeoutExpired:
-                    if STOP.is_set() or status(jid)=="stopping" or time.monotonic()>end:
-                        proc.kill()
-                        proc.communicate()
-                        raise ValueError("超时或取消")
-            result["exit_code"] = proc.returncode
-            if real:
-                reply = flow.decode(out.decode("utf8","replace"))
-                result["media_id"] = flow.first(reply,("media_id","mediaId"),
-                    lambda v:isinstance(v,str) and flow.SAFE.fullmatch(v))
-                result["quoted"] = flow.first(reply,("credits_quoted","quoted_credits"),lambda v:type(v)is int)
-                result["charged"] = flow.first(reply,("credits_charged","charged_credits"),lambda v:type(v)is int)
-                check(not any(flow.items(reply,("error",))) and not any(
-                    v in ("maybe","unconfirmed","failed","pending") for v in
-                    flow.items(reply,("charged","status","state"))),"提交结果待核对")
-            check(proc.returncode==0,"命令失败，请检查配置、素材格式和本地工具版本")
-    try:
-        folder = path(pid,"jobs",jid)
-        folder.mkdir(parents=True,exist_ok=False)
-        shot = p.get("shot")
+
+    def mark_started():
+        nonlocal started
+        started = True
         if real:
-            with flow.LOCK:
-                data = flow.inspect_cli()
+            with db(True) as c:
+                merge_receipt(c, jid, {"provider_started_at": time.time()})
+
+    def run(args):
+        check(not STOP.is_set() and status(jid) == "running", "任务中止")
+        response = run_child(args, cwd=folder, timeout=1800,
+                             cancelled=lambda: STOP.is_set() or status(jid) == "stopping",
+                             tick=lambda: heartbeat("running"), started=mark_started)
+        if real:
+            record_cli_response(jid, response)
+        else:
+            result["exit_code"] = response.exit_code
+            check(response.exit_code == 0, "本地处理失败，请检查素材和 FFmpeg 配置")
+
+    try:
+        folder = path(pid, "jobs", jid)
+        folder.mkdir(parents=True, exist_ok=False)
+        if real:
+            with flow.claim_cli():
+                data = flow.inspect_cli(tick=lambda: heartbeat("checking"))
                 with db(True) as c:
-                    check(one(c,"SELECT state FROM jobs WHERE id=?",jid)["state"]=="checking","任务中止")
-                    check(project(c,pid)["rev"]==p["rev"],"项目已修改，请重新确认")
-                    mode = flow.gate(c,pid,p,data,jid)
-                    args = flow.command(p,mode,folder)
-                    finish(c,jid,"running")
-                submitted = True
+                    check(one(c, "SELECT state FROM jobs WHERE id=?", jid)["state"] == "checking", "任务中止")
+                    check(project(c, pid)["rev"] == payload["rev"], "项目已修改，请重新确认")
+                    mode = flow.gate(c, pid, payload, data, jid)
+                    args = flow.command(payload, mode, folder)
+                    transition(c, jid, "running")
                 run(args)
-                typ = "video" if kind=="flow_video" else "image"
-                files = [f for f in folder.rglob("*") if f.suffix.lower() in media.SUFFIXES[typ]]
-                check(len(files)==1,"未找到唯一下载文件")
-                file = files[0]
-        elif kind=="mock":
-            typ,file = "video",folder/"mock.mp4"
-            media.mock(p,file,run)
-        elif kind=="extract":
-            typ,file = "image",folder/"frame.png"
-            run(media.ff("-ss",p["at"],"-i",path(p["path"]),"-frames:v",1,file))
-        elif kind=="export":
-            typ,file = "export",media.render(pid,p,folder,run)
+                file = select_download(folder, "video" if kind == "flow_video" else "image")
+        elif kind == "mock":
+            file = folder / "mock.mp4"
+            media.mock(payload, file, run)
+        elif kind == "extract":
+            file = folder / "frame.png"
+            run(media.ff("-ss", payload["at"], "-i", path(payload["path"]), "-frames:v", 1, file))
+        elif kind == "export":
+            file = media.render(pid, payload, folder, run)
         else:
             raise ValueError("未知任务")
+        heartbeat("registering")
         with db(True) as c:
-            check(one(c,"SELECT state FROM jobs WHERE id=?",jid)["state"]=="running","任务中止")
-            result["asset"] = media.register(c,pid,file,kind+" · "+p.get("code",jid[:8]),typ,shot,jid)
-            finish(c,jid,"succeeded",result=result)
+            check(one(c, "SELECT state FROM jobs WHERE id=?", jid)["state"] == "running", "任务中止")
+            result["asset"] = register_download(c, pid, jid, kind, payload, file)
+            transition(c, jid, "succeeded", result=result)
     except Exception as exc:
         with db(True) as c:
-            stopping = one(c,"SELECT state FROM jobs WHERE id=?",jid)["state"]=="stopping"
-            reason = str(exc) if type(exc) is ValueError else type(exc).__name__
-            finish(c,jid,"needs_reconcile" if submitted else ("cancelled" if stopping else "failed"),
-                   reason[:180],result)
+            stopping = one(c, "SELECT state FROM jobs WHERE id=?", jid)["state"] == "stopping"
+            if type(exc) in (ValueError, TimeoutError):
+                reason = str(exc)
+            elif isinstance(exc, ChildCancelled):
+                reason = "任务已取消"
+            else:
+                reason = type(exc).__name__
+            outcome = "needs_reconcile" if real and started else ("cancelled" if stopping else "failed")
+            transition(c, jid, outcome, reason[:180], result)
     return True
 
 
 def loop():
+    recover_pending = False
+    heartbeat("starting")
     while not STOP.is_set():
-        if not work():
-            STOP.wait(0.45)
+        try:
+            if recover_pending:
+                recover(startup=False)
+                recover_pending = False
+            heartbeat("polling")
+            if not work():
+                heartbeat("idle")
+                STOP.wait(0.45)
+        except Exception as exc:
+            # Avoid emitting raw provider paths, arguments or process output.
+            LOG.error("Worker cycle failed (%s)", type(exc).__name__)
+            heartbeat("retrying", error=type(exc).__name__)
+            recover_pending = True
+            STOP.wait(1)
+    heartbeat("stopped")

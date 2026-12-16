@@ -10,7 +10,10 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
 from typing import Literal
-from .db import BASE, ROOT, db, init, recover, check, dump, uid, event, project, asset, queue, reserved, one, path
+from .db import (
+    BASE, db, init, recover, check, dump, uid, event, project, asset, queue,
+    reserved, one, path, transition, settle,
+)
 from . import flow, media, worker
 from .schema import Film, validate, ID
 
@@ -19,7 +22,7 @@ TOOLS = {}
 
 @asynccontextmanager
 async def lifespan(app):
-    init()
+    path().mkdir(parents=True, exist_ok=True)
     lock = path("worker.lock").open("a+b")
     try:
         import sys
@@ -30,12 +33,14 @@ async def lifespan(app):
         else:
             import fcntl
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        init()
         recover()
         TOOLS.update(ffmpeg=media.available(media.FF),ffprobe=media.available(media.PROBE))
         worker.STOP.clear()
         thread = threading.Thread(target=worker.loop,daemon=True)
+        app.state.worker_thread = thread
         thread.start()
-        threading.Thread(target=flow.refresh,daemon=True).start()
+        threading.Thread(target=warm_flow_status, daemon=True).start()
         try:
             yield
         finally:
@@ -43,6 +48,14 @@ async def lifespan(app):
             thread.join()
     finally:
         lock.close()
+
+
+def warm_flow_status():
+    try:
+        flow.refresh()
+    except (ValueError, OSError):
+        # Another workspace can own the CLI at startup. Settings can refresh later.
+        pass
 
 
 app = FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
@@ -68,8 +81,13 @@ async def invalid(req,exc):
 
 
 @app.get("/api/system")
-def system():
-    return dict(**TOOLS, flow=flow.CACHE, root=str(ROOT), worker=not worker.STOP.is_set(),
+def system(request: Request):
+    progress = worker.health(getattr(request.app.state, "worker_thread", None))
+    with db() as c:
+        counts = {row["state"]: row["count"] for row in
+                  c.execute("SELECT state,COUNT(*) AS count FROM jobs GROUP BY state")}
+    return dict(**TOOLS, flow=flow.CACHE, root=str(path()),
+                worker=progress["healthy"], worker_status=progress, queue=counts,
                 instance=os.getenv("STUDIO_INSTANCE_ID"), pid=os.getpid())
 
 
@@ -132,8 +150,12 @@ def activity(pid: ID):
         assets,jobs = [],[]
         for r in c.execute("SELECT * FROM assets WHERE pid=? ORDER BY created DESC",(pid,)):
             assets.append({**dict(r),"meta":json.loads(r["meta"]),"missing":not path(r["path"]).is_file()})
+        ledger = {row["job_id"]: dict(row) for row in c.execute(
+            """SELECT l.* FROM credit_ledger l JOIN jobs j ON j.id=l.job_id WHERE j.pid=?""", (pid,)
+        )}
         for r in c.execute("SELECT * FROM jobs WHERE pid=? ORDER BY created DESC",(pid,)):
-            jobs.append({**dict(r),"payload":json.loads(r["payload"]),"result":json.loads(r["result"])})
+            jobs.append({**dict(r),"payload":json.loads(r["payload"]),
+                         "result":json.loads(r["result"]),"billing":ledger.get(r["id"])})
         return dict(assets=assets,jobs=jobs,reserved=reserved(c,pid),events=[dict(x) for x in
             c.execute("SELECT * FROM events WHERE pid=? ORDER BY ts DESC LIMIT 80",(pid,))])
 
@@ -189,7 +211,8 @@ class Task(BaseModel):
 
 
 @app.post("/api/p/{pid}/plan")
-def plan(pid:ID,t:Task):
+def plan(pid:ID,t:Task,request:Request):
+    check(worker.health(getattr(request.app.state, "worker_thread", None))["healthy"], "后台任务线程未就绪")
     real = t.kind in ("t2i","t2v","i2v")
     if real:
         check(flow.ENABLED and not flow.LOCK.locked(),"Flow 未启用或正忙")
@@ -228,8 +251,9 @@ def plan(pid:ID,t:Task):
 
 
 @app.post("/api/p/{pid}/confirm/{ticket}")
-def confirm(pid:ID,ticket:ID,accept:bool=False):
+def confirm(pid:ID,ticket:ID,request:Request,accept:bool=False):
     check(accept,"未确认")
+    check(worker.health(getattr(request.app.state, "worker_thread", None))["healthy"], "后台任务线程未就绪")
     with db(True) as c:
         t = one(c,"SELECT * FROM tickets WHERE pid=? AND id=?",pid,ticket)
         check(t["expires"]>time.time() and project(c,pid)["rev"]==t["rev"],"请求已过期或发生修改")
@@ -240,17 +264,40 @@ def confirm(pid:ID,ticket:ID,accept:bool=False):
         return queue(c,pid,"flow_image" if p["mode"]=="t2i" else "flow_video",p,ticket)
 
 
+class Settlement(BaseModel):
+    charged: int = Field(ge=0, le=1_000_000, strict=True)
+    note: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/api/p/{pid}/jobs/{jid}/settlement")
+def settle_job(pid: ID, jid: ID, entry: Settlement):
+    note = entry.note.strip()
+    check(note, "请填写账单核对依据")
+    with db(True) as c:
+        one(c, "SELECT id FROM jobs WHERE pid=? AND id=?", pid, jid)
+        settle(c, jid, entry.charged, note)
+    return {"ok": True}
+
+
+@app.post("/api/p/{pid}/jobs/{jid}/recover-local")
+def recover_job_asset(pid: ID, jid: ID):
+    with db(True) as c:
+        return {"asset": worker.recover_download(c, pid, jid)}
+
+
 @app.post("/api/p/{pid}/jobs/{jid}/{action}")
 def control(pid:ID,jid:ID,action:Literal["cancel","clear","account"]):
     with db(True) as c:
         s = one(c,"SELECT state FROM jobs WHERE pid=? AND id=?",pid,jid)["state"]
         if action=="cancel":
             check(s in ("queued","running","checking"),"任务已结束")
-            worker.finish(c,jid,"cancelled" if s=="queued" else "stopping")
+            transition(c,jid,"cancelled" if s=="queued" else "stopping")
         else:
             check(s=="needs_reconcile","仅可人工核对不确定任务")
-            c.execute("UPDATE jobs SET state=?,updated=? WHERE id=?",
-                      ("cleared" if action=="clear" else "accounted",time.time(),jid))
+            if action == "clear" and c.execute("SELECT 1 FROM credit_ledger WHERE job_id=?", (jid,)).fetchone():
+                settle(c, jid, 0, "用户人工确认未扣费")
+            else:
+                transition(c, jid, "cleared" if action=="clear" else "accounted", "人工核对")
             event(c,pid,"人工核对 "+action,jid)
     return {"ok":True}
 

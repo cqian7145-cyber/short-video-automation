@@ -1,0 +1,185 @@
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from studio import db, flow, media, worker
+from studio.api import app
+from studio.processes import run_child
+from test_studio import client, make
+
+
+def configure_fake(monkeypatch, tmp_path, scenario):
+    log = tmp_path / "fake-calls.log"
+    script = Path(__file__).with_name("fake_gflow.py").resolve()
+    monkeypatch.setattr(flow, "ENABLED", True)
+    monkeypatch.setattr(flow, "LOCK_PATH", tmp_path / "test-flow.lock")
+
+    def inspect(tick=lambda: None):
+        tick()
+        data = dict(status="已认证", balance=40, models=["fixture-model"], version="test",
+                    modes=[dict(mode="t2v", output="--out-dir", end=False)])
+        monkeypatch.setattr(flow, "CACHE", data)
+        return data
+
+    original_command = flow.command
+
+    def launch(payload, mode, folder):
+        # Check parameters from the real adapter before calling the fixture process.
+        args = original_command(payload, mode, folder)
+        assert args[1:3] == ["video", "t2v"]
+        assert args[args.index("--max-credits") + 1] == str(payload["cap"])
+        assert Path(args[args.index("--out-dir") + 1]) == folder
+        return [sys.executable, str(script), scenario, str(log)]
+
+    monkeypatch.setattr(flow, "refresh", inspect)
+    monkeypatch.setattr(flow, "inspect_cli", inspect)
+    monkeypatch.setattr(flow, "command", launch)
+    monkeypatch.setattr(sys.modules["studio.api"], "TOOLS", {"ffprobe": True})
+    return log
+
+
+def ready_project(client):
+    path = make(client)
+    payload = client.get(path).json()["doc"]
+    payload.update(remote="existing-project", budget=10, cap=8)
+    payload["nodes"][-1]["duration"] = 4
+    payload["nodes"][-1]["fields"]["模型"] = "fixture-model"
+    assert client.put(path + "?rev=1", json=payload).status_code == 200
+    preflight = client.post(path + "/plan", json={"kind": "t2v", "shot": "shot", "rev": 2})
+    assert preflight.status_code == 200, preflight.text
+    return path, preflight.json()["ticket"]
+
+
+def wait_for(client, path, job_id, expected):
+    until = time.monotonic() + 10
+    while time.monotonic() < until:
+        jobs = client.get(path + "/activity").json()["jobs"]
+        for job in jobs:
+            if job["id"] == job_id and job["state"] == expected:
+                return job
+        time.sleep(0.05)
+    pytest.fail(f"{job_id} did not reach {expected}")
+
+
+def test_fake_flow_confirms_once_and_preserves_unknown_charge(client, monkeypatch, tmp_path):
+    log = configure_fake(monkeypatch, tmp_path, "charged_without_file")
+    path, ticket = ready_project(client)
+    assert not log.exists()
+    assert client.get(path + "/activity").json()["jobs"] == []
+    assert client.post(path + f"/confirm/{ticket}").status_code == 400
+    assert not log.exists()
+
+    def confirm():
+        return client.post(path + f"/confirm/{ticket}?accept=true").status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = sorted(pool.map(lambda _: confirm(), range(2)))
+    assert statuses == [200, 400]
+    item = wait_for(client, path, ticket, "needs_reconcile")
+    assert item["result"]["media_id"] == "fixture-media"
+    assert item["result"]["outcome"] == "cli_exit"
+    assert item["billing"]["reported"] == 3
+    assert item["billing"]["charged"] is None
+    assert item["billing"]["state"] == "unknown"
+    assert log.read_text(encoding="utf8").splitlines() == ["charged_without_file"]
+    assert client.get(path + "/activity").json()["reserved"] == 8
+
+    url = path + f"/jobs/{ticket}/settlement"
+    assert client.post(url, json={"charged": 3, "note": "已查账单"}).status_code == 200
+    activity = client.get(path + "/activity").json()
+    assert activity["reserved"] == 3
+    assert activity["jobs"][0]["state"] == "accounted"
+    assert activity["jobs"][0]["billing"]["state"] == "settled"
+    assert client.post(url, json={"charged": 0, "note": "重复修改"}).status_code == 400
+
+
+def test_restore_local_output_without_another_cli_call(client, monkeypatch, tmp_path):
+    log = configure_fake(monkeypatch, tmp_path, "success")
+    path, ticket = ready_project(client)
+    res = client.post(path + f"/confirm/{ticket}?accept=true")
+    assert res.status_code == 200, res.text
+    item = wait_for(client, path, ticket, "needs_reconcile")
+    assert item["result"]["outcome"] == "completed"
+    folder = db.path(path.rsplit("/", 1)[-1], "jobs", ticket)
+    artifact = folder / "take.mp4"
+    artifact.write_bytes(b"fixture")
+
+    def register(conn, pid, file, name, kind, shot, job):
+        assert file == artifact
+        assert kind == "video"
+        assert job == ticket
+        conn.execute("INSERT INTO assets VALUES(?,?,?,?,?,?,?,?,?)",
+                     ("fake-asset", pid, job, shot, kind, name, str(file.relative_to(db.path())),
+                      "{}", time.time()))
+        return "fake-asset"
+
+    monkeypatch.setattr(media, "register", register)
+    url = path + f"/jobs/{ticket}/recover-local"
+    res = client.post(url)
+    assert res.status_code == 200, res.text
+    assert res.json()["asset"] == "fake-asset"
+    assert client.post(url).status_code == 400
+    item = wait_for(client, path, ticket, "succeeded")
+    assert item["billing"]["state"] == "unknown"
+    assert log.read_text(encoding="utf8").splitlines() == ["success"]
+
+
+def test_worker_death_visible_and_blocks_queue(client, monkeypatch):
+    project_path = make(client)
+    monkeypatch.setattr(app.state, "worker_thread", threading.Thread())
+    health = client.get("/api/system").json()
+    assert health["worker"] is False
+    assert health["worker_status"]["alive"] is False
+    req = client.post(project_path + "/plan", json={"kind": "mock", "shot": "shot", "rev": 1})
+    assert req.status_code == 400
+    assert "后台任务线程未就绪" in req.json()["detail"]
+
+
+def test_v1_migration_keeps_project_ids_and_unknown_reservations(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "ROOT", tmp_path)
+    with sqlite3.connect(tmp_path / "studio.db") as conn:
+        conn.executescript((db.BASE / "001.sql").read_text(encoding="utf8"))
+        conn.execute("INSERT INTO projects VALUES('project',1,'{}',0)")
+        for job_id, state in (("old", "succeeded"), ("clear", "cleared")):
+            conn.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)",
+                         (job_id, "project", "flow_video", state, '{"cap":8}',
+                          '{"charged":3}', "", 1, 1))
+    db.init()
+    db.init()
+    with db.db(True) as conn:
+        assert db.project(conn, "project")["id"] == "project"
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.reserved(conn, "project") == 8
+        assert conn.execute("SELECT COUNT(*) FROM credit_ledger").fetchone()[0] == 2
+        with pytest.raises(ValueError):
+            db.transition(conn, "old", "queued")
+
+
+def test_flow_cli_lock_spans_processes(tmp_path, monkeypatch):
+    monkeypatch.setattr(flow, "LOCK_PATH", tmp_path / "shared.lock")
+    probe = (
+        "from pathlib import Path\nimport sys\n"
+        "from studio import flow\nflow.LOCK_PATH = Path(sys.argv[1])\n"
+        "try:\n    with flow.claim_cli(): print('acquired')\n"
+        "except ValueError:\n    print('busy')\n"
+    )
+    command = [sys.executable, "-c", probe, str(flow.LOCK_PATH)]
+    with flow.claim_cli():
+        assert subprocess.check_output(command, text=True, timeout=10).strip() == "busy"
+    assert subprocess.check_output(command, text=True, timeout=10).strip() == "acquired"
+
+
+def test_fake_cli_timeout_and_invalid_output(tmp_path):
+    script = Path(__file__).with_name("fake_gflow.py").resolve()
+    log = tmp_path / "calls"
+    with pytest.raises(TimeoutError):
+        run_child([sys.executable, str(script), "timeout", str(log)], timeout=0.1)
+    response = run_child([sys.executable, str(script), "invalid", str(log)], timeout=5)
+    assert response.exit_code == 0
+    assert flow.decode(response.stdout) == {}

@@ -120,7 +120,7 @@ try {
         [Environment]::SetEnvironmentVariable('STUDIO_PORT', $oldPort, 'Process')
     }
     $launcherIdentity = Get-StudioProcessIdentity -Process $launcher
-    $record = [ordered]@{ launcher = $launcherIdentity; server = $null; port = $Port }
+    $record = [ordered]@{ launcher = $launcherIdentity; server = $null; port = $Port; instance = $instance }
     $record | ConvertTo-Json -Compress -Depth 3 | Set-Content -LiteralPath $pidFile -Encoding Ascii
 
     $ready = $false
