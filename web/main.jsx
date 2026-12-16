@@ -113,6 +113,10 @@ function Studio(){
   await api('p/'+pid+'/jobs/'+id+'/settlement',{charged:Number(entry),note})
   await poll(pid)
  }
+ async function checkRemote(id){
+  await api('p/'+pid+'/jobs/'+id+'/check-remote',{})
+  await poll(pid)
+ }
  async function restoreJob(id){
   await api('p/'+pid+'/jobs/'+id+'/recover-local',{})
   await poll(pid)
@@ -136,6 +140,9 @@ function Studio(){
  {j.billing?.state==='unknown'&&['succeeded','needs_reconcile','accounted'].includes(j.state)&&
    <button onClick={()=>settleJob(j.id)}>登记实际扣费</button>}
  {j.billing?.state==='settled'&&<small>人工核对 {j.billing.charged} 积分</small>}
+ {['needs_reconcile','accounted'].includes(j.state)&&j.result.media_id&&
+   <button onClick={()=>checkRemote(j.id)}>只读核对 Flow</button>}
+ {j.result.remote_check&&<small>Flow 状态 {j.result.remote_check.status}</small>}
  {['needs_reconcile','accounted'].includes(j.state)&&j.result.outcome==='completed'&&
    <button onClick={()=>restoreJob(j.id)}>恢复本地素材</button>}
  {j.result.asset&&<button onClick={()=>{if(j.payload.shot)select(j.payload.shot);go(j.kind==='export'?'交付':['flow_image','extract'].includes(j.kind)?'资产':'选片');dock(false)}}>查看结果</button>}

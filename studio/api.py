@@ -11,7 +11,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
 from typing import Literal
 from .db import (
-    BASE, db, init, recover, check, dump, uid, event, project, asset, queue,
+    BASE, db, init, recover, check, dump, uid, event, project, asset, queue, merge_receipt,
     reserved, one, path, transition, settle,
 )
 from . import flow, media, worker
@@ -278,6 +278,21 @@ def settle_job(pid: ID, jid: ID, entry: Settlement):
         one(c, "SELECT id FROM jobs WHERE pid=? AND id=?", pid, jid)
         settle(c, jid, entry.charged, note)
     return {"ok": True}
+
+
+@app.post("/api/p/{pid}/jobs/{jid}/check-remote")
+def check_job_status(pid: ID, jid: ID):
+    with db() as c:
+        job = one(c, "SELECT kind,state,payload,result FROM jobs WHERE pid=? AND id=?", pid, jid)
+    check(job["kind"] in {"flow_video", "flow_image"} and job["state"] in {
+        "needs_reconcile", "accounted", "succeeded"
+    }, "此任务无需核对 Flow 媒体")
+    media_id = json.loads(job["result"]).get("media_id")
+    provider = flow.check_media_status(media_id, json.loads(job["payload"]).get("profile"))
+    with db(True) as c:
+        merge_receipt(c, jid, {"remote_check": provider})
+        event(c, pid, "Flow 只读核对", jid)
+    return provider
 
 
 @app.post("/api/p/{pid}/jobs/{jid}/recover-local")

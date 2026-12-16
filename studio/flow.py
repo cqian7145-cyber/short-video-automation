@@ -217,3 +217,21 @@ def command(p,mode,folder):
         args.extend([key,str(file)])
     check(not p["prompt"].lstrip().startswith("-"),"标题不能以选项开头")
     return args
+
+
+def check_media_status(media_id, original_profile):
+    """Check a previously recorded media ID without starting a new generation."""
+    check(BIN, "未发现 Flow CLI")
+    check(isinstance(media_id, str) and SAFE.fullmatch(media_id), "任务没有可核对的 Media ID")
+    check(PROFILE and original_profile == PROFILE, "请选用提交任务时的明确 Flow Profile")
+    with claim_cli():
+        help_text = call("data", "media", "--help")
+        check(all(has(help_text, flag) for flag in ("--check", "--output", "--profile")),
+              "当前 CLI 未验证支持指定 Profile 的远程只读核对")
+        reply = decode(call("data", "media", media_id, "--check", "--output", "json", "--profile", PROFILE))
+    status = first(reply, ("flow_status", "generation_status", "status"),
+                   lambda value: isinstance(value, str))
+    normalized = status.strip().lower().replace(" ", "_") if status else "unknown"
+    if normalized not in {"generated", "running", "failed", "not_found"}:
+        normalized = "unknown"
+    return {"status": normalized, "checked_at": time.time()}

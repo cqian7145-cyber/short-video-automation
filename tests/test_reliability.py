@@ -190,3 +190,30 @@ def test_preflight_snapshot_rejects_changed_cli_contract(client, monkeypatch, tm
     monkeypatch.setattr(flow, "CACHE", {**flow.CACHE, "version": "changed"})
     assert client.post(path + f"/confirm/{ticket}?accept=true").status_code == 400
     assert not log.exists()
+
+def test_remote_check_requires_verified_profile_and_read_only_flags(tmp_path, monkeypatch):
+    monkeypatch.setattr(flow, "BIN", "test-cli")
+    monkeypatch.setattr(flow, "PROFILE", "fixture-profile")
+    monkeypatch.setattr(flow, "LOCK_PATH", tmp_path / "test-flow.lock")
+    calls = []
+
+    def fake_call(*args):
+        calls.append(args)
+        if args[-1] == "--help":
+            return "--check --output --profile"
+        return '{"flow_status":"generated","credits_charged":30}'
+
+    monkeypatch.setattr(flow, "call", fake_call)
+    with pytest.raises(ValueError):
+        flow.check_media_status("fixture-media", "different-profile")
+    assert not calls
+    result = flow.check_media_status("fixture-media", "fixture-profile")
+    assert result["status"] == "generated"
+    assert "charged" not in result
+    assert calls == [
+        ("data", "media", "--help"),
+        ("data", "media", "fixture-media", "--check", "--output", "json", "--profile", "fixture-profile"),
+    ]
+    monkeypatch.setattr(flow, "call", lambda *args: "--output --profile")
+    with pytest.raises(ValueError, match="远程只读"):
+        flow.check_media_status("fixture-media", "fixture-profile")
