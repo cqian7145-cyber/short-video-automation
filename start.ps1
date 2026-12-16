@@ -13,7 +13,7 @@ function Get-ProjectPythonMinor {
     param([string]$Executable)
     if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) { return }
     try {
-        $minor = & $Executable -X utf8 -c 'import sys; print("{}.{}".format(*sys.version_info[:2])) if sys.prefix != sys.base_prefix else sys.exit(1)' 2>$null
+        $minor = & $Executable -X utf8 -c 'import sys; print(*sys.version_info[:2], sep=chr(46)) if sys.prefix != sys.base_prefix else sys.exit(1)' 2>$null
         if ($LASTEXITCODE -eq 0) { return [string]$minor }
     } catch {
         return
@@ -92,7 +92,7 @@ try {
         }
         Invoke-StudioTool $uv.Source @('pip', 'install', '--python', $python, '-r', 'requirements.txt') 'Could not install Studio dependencies'
     }
-    Invoke-StudioTool $python @('-X', 'utf8', '-c', 'import sys, fastapi, pydantic; print("Python", sys.version.split()[0], "FastAPI", fastapi.__version__, "Pydantic", pydantic.__version__); from studio.api import app; print("Studio API import OK")') 'Studio backend import failed. Read the Python traceback above'
+    Invoke-StudioTool $python @('-X', 'utf8', '-m', 'studio.preflight') 'Studio backend import failed. Read the Python traceback above'
 
     $index = Join-Path $root 'dist\index.html'
     if ($BuildFrontend -or -not (Test-Path -LiteralPath $index -PathType Leaf)) {

@@ -9,7 +9,7 @@
 | .python-version、requirements.txt | 固定支持 Python 3.12；明确 Pydantic 版本下限 |
 | start.ps1 | 以 uv 创建和验证项目虚拟环境，保留旧环境，先检查导入，复用现有 dist |
 | stop.ps1、scripts/studio-process.ps1 | 用进程启动时间验证 PID 归属，清理启动失败的进程树，回收无效记录 |
-| studio/api.py | 健康检查返回实例标识和实际服务进程号，启动脚本验证响应归属 |
+| studio/preflight.py、studio/api.py | 单独核验 Python、FastAPI、Pydantic 和 Studio 导入；健康检查返回实例标识和实际服务进程号，启动脚本验证响应归属 |
 | scripts/doctor.ps1、README.md、.gitignore | 可见的版本诊断、启动说明、排除备份目录和互斥文件 |
 | .github/workflows/ci.yml | Windows 端从旧 3.14 虚拟环境迁移的启动验收，验证 API、前端和 PID 清理 |
 
