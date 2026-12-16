@@ -237,6 +237,7 @@ def test_recovery_rejects_a_removed_target_shot(tmp_path, monkeypatch):
         db.queue(conn, "project", "flow_video", {"shot": "removed", "cap": 8}, "job")
         db.transition(conn, "job", "checking")
         db.transition(conn, "job", "running")
+        db.reserve_possible_charge(conn, "job")
         db.merge_receipt(conn, "job", {"outcome": "completed", "media_id": "fixture"})
         db.transition(conn, "job", "needs_reconcile")
         db.settle(conn, "job", 3, "核对测试账单")
