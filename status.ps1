@@ -1,9 +1,17 @@
+param([ValidateRange(1,65535)][int]$Port = 8000)
+
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'scripts\studio-process.ps1')
 
 $record = Read-StudioPidFile -Path (Join-Path $PSScriptRoot 'studio.pid')
 if (-not $record) {
     Write-Host 'Studio has no active PID record for this checkout.'
+    $listeners = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+    if ($listeners.Count -gt 0) {
+        $listeners | Select-Object LocalAddress, LocalPort, OwningProcess | Format-Table -AutoSize
+    } else {
+        Write-Host "No TCP listener was found on port $Port."
+    }
     return
 }
 $server = Find-StudioOwnedProcess -Identity $record.server

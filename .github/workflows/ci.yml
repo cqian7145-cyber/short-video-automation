@@ -63,6 +63,16 @@ jobs:
           try {
             .\start.ps1 -NoBrowser -Port 8010
             .\status.ps1
+            $original = Get-Content -LiteralPath 'studio.pid' -Raw | ConvertFrom-Json
+            Set-Content -LiteralPath 'studio.pid' -Value $original.launcher.id -Encoding Ascii
+            try {
+              .\repair-pid.ps1 -Port 8010
+              $migrated = Get-Content -LiteralPath 'studio.pid' -Raw | ConvertFrom-Json
+              if ($migrated.server.id -ne $original.server.id) { throw 'Legacy PID migration changed the server ID.' }
+            } catch {
+              $original | ConvertTo-Json -Depth 3 -Compress | Set-Content -LiteralPath 'studio.pid' -Encoding Ascii
+              throw
+            }
             $api = Invoke-RestMethod -Uri 'http://127.0.0.1:8010/api/system'
             if ((Get-Content -LiteralPath 'studio.pid' -Raw | ConvertFrom-Json).port -ne 8010) { throw 'Studio recorded the wrong port.' }
             if (-not $api.worker -or -not $api.instance -or $api.flow.enabled) { throw 'Studio API is not ready in Mock mode.' }

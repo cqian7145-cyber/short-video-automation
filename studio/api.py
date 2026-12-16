@@ -90,7 +90,7 @@ def system(request: Request):
                   c.execute("SELECT state,COUNT(*) AS count FROM jobs GROUP BY state")}
     return dict(**TOOLS, flow=flow.CACHE, root=str(path()),
                 worker=progress["healthy"], worker_status=progress, queue=counts,
-                canvas_rules=EDGE_RULES, canvas_reversible=sorted(REVERSIBLE),
+                checkout=str(BASE.parent), canvas_rules=EDGE_RULES, canvas_reversible=sorted(REVERSIBLE),
                 instance=os.getenv("STUDIO_INSTANCE_ID"), pid=os.getpid())
 
 

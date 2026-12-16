@@ -295,3 +295,20 @@ def test_v2_upgrade_backs_up_before_reopening_unverified_execution(tmp_path, mon
         assert db.one(conn, "SELECT state FROM jobs WHERE id=?", "legacy")["state"] == "needs_reconcile"
         assert db.reserved(conn, "p") == 3
         assert db.one(conn, "SELECT charged FROM credit_ledger WHERE job_id=?", "legacy")["charged"] == 3
+
+def test_process_cleanup_after_parent_already_exits(tmp_path):
+    escaped = tmp_path / "child-outlived-parent"
+    child = "import sys,time; from pathlib import Path; time.sleep(1.5); Path(sys.argv[1]).touch()"
+    parent = "import subprocess,sys; subprocess.Popen([sys.executable,'-c',sys.argv[1],sys.argv[2]])"
+    response = run_child([sys.executable, "-c", parent, child, str(escaped)], timeout=5)
+    assert response.exit_code == 0
+    time.sleep(1.8)
+    assert not escaped.exists()
+
+
+def test_stderr_category_never_contains_credentials():
+    script = "import sys; print('login required private-secret-value', file=sys.stderr); sys.exit(7)"
+    response = run_child([sys.executable, "-c", script], timeout=5)
+    assert response.exit_code == 7
+    assert response.diagnostic == "authentication"
+    assert "private-secret-value" not in repr(response)

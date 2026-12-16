@@ -70,7 +70,8 @@ def record_cli_response(jid, response):
         outcome = "completed"
     with db(True) as c:
         merge_receipt(c, jid, dict(outcome=outcome, exit_code=response.exit_code,
-                                  media_id=media_id, quoted=quoted, charged=charged))
+                                  media_id=media_id, quoted=quoted, charged=charged,
+                                  diagnostic=response.diagnostic))
     check(outcome == "completed", {
         "cli_exit": "CLI 返回错误，生成与费用待核对",
         "invalid_response": "CLI 没有返回可识别的 JSON，生成与费用待核对",
@@ -133,6 +134,7 @@ def work():
             record_cli_response(jid, response)
         else:
             result["exit_code"] = response.exit_code
+            result["diagnostic"] = response.diagnostic
             check(response.exit_code == 0, "本地处理失败，请检查素材和 FFmpeg 配置")
 
     try:
