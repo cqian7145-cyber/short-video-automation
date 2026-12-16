@@ -65,3 +65,7 @@ npm.cmd run e2e
 ## 当前边界
 
 单人 Windows 本地工作台，前端和 API 共享同一个回环端口，默认为 8000。V1 用 React JSX、FastAPI、SQLite 和 FFmpeg。批量 Movie Manifest 执行、人物实体、4K、远程部署及自动视觉评分留待后续。真实 CLI 对接与 Windows 启动尚待在实际机器验收，详见 docs/ENVIRONMENT_REPORT.md。
+
+## 审计与验收
+
+[代码审计](docs/CODE_AUDIT.md) · [规格对照](docs/REQUIREMENTS_TRACEABILITY.md) · [测试报告](docs/TEST_REPORT.md) · [数据库迁移](docs/DATA_MIGRATION.md) · [已知边界](docs/KNOWN_LIMITATIONS.md)

@@ -21,7 +21,7 @@
 | 用户电脑的 Python 3.14 与 Pydantic 错误 | 用户提供了版本和错误信息 |
 | 本次修改的发布验证 | GitHub 提交可核对 |
 | 用户电脑上的 uv 安装、重建、启动与导入 | 等待 Windows 工作区执行器恢复后运行 |
-| 构建、Pytest、Vitest、Playwright | 查看当前提交的 GitHub Actions 运行记录 |
+| 托管 Windows 与 Linux | 启动、两个平台的 Pytest、Vitest 和浏览器用例通过。详见 [测试报告](TEST_REPORT.md) |
 | 真实 Flow 登录、余额、模型、单镜头生成 | 待验收。Windows CI 关闭 Flow |
 
 更完整的功能验收依赖本地 FFmpeg、FFprobe 和实际的 gflow-cli 版本。付费生成必须由用户在工作台审核确认。

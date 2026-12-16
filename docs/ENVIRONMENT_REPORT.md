@@ -1,12 +1,9 @@
 # 环境与验收记录
 
-| 项 | 本次结果 |
+| 项目 | 当前证据 |
 | --- | --- |
-| GitHub 仓库 | 可公开读取。首次写入返回 403 Resource not accessible by integration |
-| Windows 本地命令 | 执行器启动失败。工作目录和本机依赖未核验 |
-| JavaScript 数据逻辑 | 10 项独立逻辑检查及 4 个前端测试案例通过。测试案例直接在 JavaScript 环境执行，未运行 Vitest CLI |
-| React 构建、Pytest、Playwright | 验收脚本已随源码交付。等待可执行环境运行 |
-| 本机 gflow-cli、登录、主机、余额 | 未核验。不能据此判断是否安装 |
-| Flow 计费 | 本次没有发起生成任务 |
-
-启动后运行 doctor.ps1 并打开工作台的「设置」进行只读诊断。Flow 能力仅在工作台读取到相应数据后展示。
+| GitHub | 已提交源码与审计整改。查看 [测试报告](TEST_REPORT.md) 了解对应提交 |
+| 托管 Windows | PowerShell 5.1 从 Python 3.14 环境迁移，8010 启动及 MP4 验收通过 |
+| 托管 Linux | 构建、Vitest、Pytest、浏览器到成片的 Playwright 用例通过 |
+| 用户电脑 | Windows 执行器未能启动，未写入本机目录或读取用户项目数据 |
+| 账户与计费 | 本机 gflow-cli 和账户未核验，本次未提交真实生成 |
