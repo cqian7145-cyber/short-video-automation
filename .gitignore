@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.venv/
+.env
+__pycache__/
+.pytest_cache/
+*.db*
+workspace/
+*.mp4
+*.mov
+*.webm
+*.log
+*.pid
+test-results/
+playwright-report/
