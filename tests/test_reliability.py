@@ -94,9 +94,17 @@ def test_fake_flow_confirms_once_and_preserves_unknown_charge(client, monkeypatc
     assert client.post(url, json={"charged": 3, "note": "已查账单"}).status_code == 200
     activity = client.get(path + "/activity").json()
     assert activity["reserved"] == 3
-    assert activity["jobs"][0]["state"] == "accounted"
+    assert activity["jobs"][0]["state"] == "needs_reconcile"
     assert activity["jobs"][0]["billing"]["state"] == "settled"
     assert client.post(url, json={"charged": 0, "note": "重复修改"}).status_code == 400
+    blocked = client.post(path + "/plan", json={"kind": "t2v", "shot": "shot", "rev": 2})
+    assert blocked.status_code == 400
+    assert "待核对" in blocked.json()["detail"]
+    doc = client.get(path).json()["doc"]
+    doc["nodes"] = [node for node in doc["nodes"] if node["id"] != "shot"]
+    protected = client.put(path + "?rev=2", json=doc)
+    assert protected.status_code == 400
+    assert "镜头" in protected.json()["detail"]
 
 
 def test_restore_local_output_without_another_cli_call(client, monkeypatch, tmp_path):
@@ -106,6 +114,8 @@ def test_restore_local_output_without_another_cli_call(client, monkeypatch, tmp_
     assert res.status_code == 200, res.text
     item = wait_for(client, path, ticket, "needs_reconcile")
     assert item["result"]["outcome"] == "completed"
+    assert client.post(path + f"/jobs/{ticket}/settlement",
+                       json={"charged": 3, "note": "已查账单"}).status_code == 200
     folder = db.path(path.rsplit("/", 1)[-1], "jobs", ticket)
     artifact = folder / "take.mp4"
     artifact.write_bytes(b"fixture")
@@ -126,7 +136,8 @@ def test_restore_local_output_without_another_cli_call(client, monkeypatch, tmp_
     assert res.json()["asset"] == "fake-asset"
     assert client.post(url).status_code == 400
     item = wait_for(client, path, ticket, "succeeded")
-    assert item["billing"]["state"] == "unknown"
+    assert item["billing"]["state"] == "settled"
+    assert item["billing"]["charged"] == 3
     assert log.read_text(encoding="utf8").splitlines() == ["success"]
 
 
@@ -154,7 +165,7 @@ def test_v1_migration_keeps_project_ids_and_unknown_reservations(tmp_path, monke
     db.init()
     with db.db(True) as conn:
         assert db.project(conn, "project")["id"] == "project"
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
         assert db.reserved(conn, "project") == 8
         assert conn.execute("SELECT COUNT(*) FROM credit_ledger").fetchone()[0] == 2
         with pytest.raises(ValueError):
@@ -232,3 +243,52 @@ def test_recovery_rejects_a_removed_target_shot(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="原镜头已移除"):
             worker.recover_download(conn, "project", "job")
         assert db.reserved(conn, "project") == 3
+
+@pytest.mark.parametrize("status, execution", [
+    ("running", "needs_reconcile"), ("not_found", "needs_reconcile"),
+    ("unknown", "needs_reconcile"), ("failed", "failed"), ("generated", "awaiting_asset"),
+])
+def test_remote_observation_never_settles_bill(tmp_path, monkeypatch, status, execution):
+    monkeypatch.setattr(db, "ROOT", tmp_path)
+    db.init()
+    with db.db(True) as conn:
+        conn.execute("INSERT INTO projects VALUES('p',1,'{}',0)")
+        db.queue(conn, "p", "flow_video", {"cap": 8}, "job")
+        db.transition(conn, "job", "running")
+        db.reserve_possible_charge(conn, "job")
+        db.merge_receipt(conn, "job", {"media_id": "receipt"})
+        db.transition(conn, "job", "needs_reconcile")
+        db.apply_remote_observation(conn, "job", "receipt", {"status": status, "checked_at": 2})
+        db.apply_remote_observation(conn, "job", "receipt", {"status": "failed", "checked_at": 1})
+        assert db.one(conn, "SELECT state FROM jobs WHERE id=?", "job")["state"] == execution
+        assert db.one(conn, "SELECT state FROM credit_ledger WHERE job_id=?", "job")["state"] == "unknown"
+        assert db.reserved(conn, "p") == 8
+        if status == "failed":
+            db.settle(conn, "job", 2, "核对了失败任务账单")
+            assert db.reserved(conn, "p") == 2
+            assert db.one(conn, "SELECT state FROM jobs WHERE id=?", "job")["state"] == "failed"
+
+
+def test_v2_upgrade_backs_up_before_reopening_unverified_execution(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "ROOT", tmp_path)
+    db.init()
+    with db.db(True) as conn:
+        conn.execute("INSERT INTO projects VALUES('p',1,'{}',0)")
+        db.queue(conn, "p", "flow_video", {"cap": 8}, "legacy")
+        db.transition(conn, "legacy", "running")
+        db.reserve_possible_charge(conn, "legacy")
+        db.transition(conn, "legacy", "needs_reconcile")
+        db.settle(conn, "legacy", 3, "真实账单")
+        conn.execute("UPDATE jobs SET state='accounted' WHERE id='legacy'")
+        conn.execute("PRAGMA user_version=2")
+    db.init()
+    db.init()
+    backups = list(tmp_path.glob("studio.pre-v3-from-v2-*.sqlite3"))
+    assert len(backups) == 1
+    with sqlite3.connect(backups[0]) as snapshot:
+        assert snapshot.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert snapshot.execute("SELECT state FROM jobs").fetchone()[0] == "accounted"
+    with db.db() as conn:
+        assert db.one(conn, "SELECT state FROM jobs WHERE id=?", "legacy")["state"] == "needs_reconcile"
+        assert db.reserved(conn, "p") == 3
+        assert db.one(conn, "SELECT charged FROM credit_ledger WHERE job_id=?", "legacy")["charged"] == 3

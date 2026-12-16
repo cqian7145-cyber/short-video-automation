@@ -46,23 +46,45 @@ def db(write=False):
         conn.close()
 
 
+PENDING_STATES = ("queued", "checking", "running", "stopping", "needs_reconcile", "awaiting_asset")
+PENDING_PLACEHOLDERS = ",".join("?" for _ in PENDING_STATES)
+
 JOB_TRANSITIONS = {
     "queued": {"checking", "running", "cancelled"},
     "checking": {"running", "stopping", "failed", "cancelled"},
     "running": {"stopping", "succeeded", "failed", "needs_reconcile"},
     "stopping": {"cancelled", "failed", "needs_reconcile"},
-    "needs_reconcile": {"cleared", "accounted", "succeeded"},
-    "accounted": {"succeeded"},
+    "needs_reconcile": {"awaiting_asset", "succeeded", "failed"},
+    "awaiting_asset": {"succeeded"},
 }
+
+
+def backup_before_upgrade(c, version):
+    destination = path(f"studio.pre-v3-from-v{version}-{uid()}.sqlite3")
+    partial = destination.with_suffix(".tmp")
+    try:
+        snapshot = sqlite3.connect(partial)
+        try:
+            c.backup(snapshot)
+            check(snapshot.execute("PRAGMA quick_check").fetchone()[0] == "ok", "升级前数据库备份校验失败")
+        finally:
+            snapshot.close()
+        partial.replace(destination)
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def init():
     ROOT.mkdir(exist_ok=True, parents=True)
     with db() as c:
         c.execute("PRAGMA journal_mode=WAL")
+        previous = c.execute("PRAGMA user_version").fetchone()[0]
+        check(previous <= 3, "数据版本较新")
+        if previous in (1, 2):
+            backup_before_upgrade(c, previous)
     with db(True) as c:
         version = c.execute("PRAGMA user_version").fetchone()[0]
-        check(version <= 2, "数据版本较新")
+        check(version <= 3, "数据版本较新")
         if version == 0:
             # These schema files contain only plain DDL and the version PRAGMA.
             for statement in (BASE / "001.sql").read_text(encoding="utf8").split(";"):
@@ -88,7 +110,20 @@ def init():
                     (job["id"], cap, billing, credit_value(receipt.get("quoted")),
                      credit_value(receipt.get("charged")), time.time()),
                 )
-            c.execute("PRAGMA user_version=2")
+            version = 2
+        if version == 2:
+            # Previous versions used billing acknowledgements as execution states.
+            for job in c.execute("SELECT id,pid,state FROM jobs WHERE state IN ('accounted','cleared')").fetchall():
+                merge_receipt(c, job["id"], {"legacy_execution_state": job["state"]})
+                c.execute("UPDATE jobs SET state='needs_reconcile',note=?,updated=? WHERE id=?",
+                          ("旧版账单已处理，远程执行结果待核对", time.time(), job["id"]))
+                event(c, job["pid"], "迁移：重新核对执行状态", job["id"])
+            # Older active jobs could still have a reserved ledger even when the CLI had started.
+            c.execute("""UPDATE credit_ledger SET state='unknown',updated=?
+                         WHERE state='reserved' AND job_id IN
+                           (SELECT id FROM jobs WHERE state IN ('running','stopping','needs_reconcile'))""",
+                      (time.time(),))
+            c.execute("PRAGMA user_version=3")
 
 
 def credit_value(value):
@@ -116,14 +151,35 @@ def transition(c, jid, state, note="", result=None):
     if result is not None:
         merge_receipt(c, jid, result)
     c.execute("UPDATE jobs SET state=?,note=?,updated=? WHERE id=?", (state, note, time.time(), jid))
-    billing = {
-        "cancelled": "released", "failed": "released",
-        "needs_reconcile": "unknown", "succeeded": "unknown", "accounted": "unknown",
-    }.get(state)
-    if billing:
-        c.execute("UPDATE credit_ledger SET state=?,updated=? WHERE job_id=? AND state!='settled'",
-                  (billing, time.time(), jid))
     event(c, job["pid"], state, jid)
+
+
+def reserve_possible_charge(c, jid):
+    c.execute("""UPDATE credit_ledger SET state='unknown',updated=?
+                 WHERE job_id=? AND state='reserved'""", (time.time(), jid))
+
+
+def release_unsubmitted(c, jid):
+    # Call only when the local executor can prove no provider subprocess was started.
+    c.execute("""UPDATE credit_ledger SET state='released',updated=?
+                 WHERE job_id=? AND state IN ('reserved','unknown')""", (time.time(), jid))
+
+
+def apply_remote_observation(c, jid, media_id, observation):
+    job = one(c, "SELECT pid,state,result FROM jobs WHERE id=?", jid)
+    result = json.loads(job["result"])
+    check(result.get("media_id") == media_id, "任务媒体标识已改变，请重新核对")
+    previous = result.get("remote_check")
+    if previous and previous["checked_at"] > observation["checked_at"]:
+        return previous
+    merge_receipt(c, jid, {"remote_check": observation})
+    event(c, job["pid"], "Flow 只读核对", jid)
+    if job["state"] == "needs_reconcile":
+        if observation["status"] == "failed":
+            transition(c, jid, "failed", "Flow 已确认执行失败，费用按账本核对")
+        elif observation["status"] == "generated":
+            transition(c, jid, "awaiting_asset", "Flow 已生成，等待登记本地素材")
+    return observation
 
 
 def settle(c, jid, charged, note):
@@ -132,9 +188,8 @@ def settle(c, jid, charged, note):
     row = one(c, """SELECT l.state,j.pid,j.state AS job_state FROM credit_ledger l
                      JOIN jobs j ON j.id=l.job_id WHERE l.job_id=?""", jid)
     check(row["state"] == "unknown", "费用不在待结算状态")
-    check(row["job_state"] in {"succeeded", "needs_reconcile", "accounted"}, "任务尚未进入可结算状态")
-    if row["job_state"] == "needs_reconcile":
-        transition(c, jid, "cleared" if amount == 0 else "accounted", "人工核对，未重新提交")
+    check(row["job_state"] in {"succeeded", "failed", "needs_reconcile", "awaiting_asset"},
+          "任务尚未进入可结算状态")
     c.execute("""UPDATE credit_ledger SET state='settled', charged=?,
                  settlement_note=?, settled_at=?, updated=? WHERE job_id=?""",
               (amount, note, time.time(), time.time(), jid))
@@ -155,6 +210,10 @@ def recover(startup=True):
             else:
                 continue
             transition(c, job["id"], next_state, "服务中断，未自动重试")
+            if next_state == "needs_reconcile":
+                reserve_possible_charge(c, job["id"])
+            else:
+                release_unsubmitted(c, job["id"])
         if startup:
             c.execute("DELETE FROM tickets")
 

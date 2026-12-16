@@ -11,8 +11,9 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
 from typing import Literal
 from .db import (
-    BASE, db, init, recover, check, dump, uid, event, project, asset, queue, merge_receipt,
-    reserved, one, path, transition, settle,
+    BASE, db, init, recover, check, dump, uid, event, project, asset, queue,
+    reserved, one, path, transition, settle, release_unsubmitted, apply_remote_observation,
+    PENDING_STATES, PENDING_PLACEHOLDERS,
 )
 from . import flow, media, worker
 from .schema import Film, validate, ID
@@ -130,7 +131,8 @@ def save(pid: ID,rev:int,f:Film):
         shots = {n.id for n in f.nodes if n.type=="shot"}
         for r in c.execute("SELECT DISTINCT shot FROM assets WHERE pid=? AND shot IS NOT NULL",(pid,)):
             check(r[0] in shots,"含素材的镜头受保护，请保留镜头")
-        for r in c.execute("SELECT payload FROM jobs WHERE pid=? AND state IN ('queued','checking','running','stopping','needs_reconcile')",(pid,)):
+        for r in c.execute(f"SELECT payload FROM jobs WHERE pid=? AND state IN ({PENDING_PLACEHOLDERS})",
+                           (pid, *PENDING_STATES)):
             sid = json.loads(r[0]).get("shot")
             check(not sid or sid in shots,"任务关联的镜头不能移除")
         c.execute("UPDATE projects SET rev=rev+1,doc=?,updated=? WHERE id=?",(f.model_dump_json(),time.time(),pid))
@@ -285,14 +287,12 @@ def check_job_status(pid: ID, jid: ID):
     with db() as c:
         job = one(c, "SELECT kind,state,payload,result FROM jobs WHERE pid=? AND id=?", pid, jid)
     check(job["kind"] in {"flow_video", "flow_image"} and job["state"] in {
-        "needs_reconcile", "accounted", "succeeded"
+        "needs_reconcile", "awaiting_asset", "failed", "succeeded"
     }, "此任务无需核对 Flow 媒体")
     media_id = json.loads(job["result"]).get("media_id")
     provider = flow.check_media_status(media_id, json.loads(job["payload"]).get("profile"))
     with db(True) as c:
-        merge_receipt(c, jid, {"remote_check": provider})
-        event(c, pid, "Flow 只读核对", jid)
-    return provider
+        return apply_remote_observation(c, jid, media_id, provider)
 
 
 @app.post("/api/p/{pid}/jobs/{jid}/recover-local")
@@ -307,14 +307,14 @@ def control(pid:ID,jid:ID,action:Literal["cancel","clear","account"]):
         s = one(c,"SELECT state FROM jobs WHERE pid=? AND id=?",pid,jid)["state"]
         if action=="cancel":
             check(s in ("queued","running","checking"),"任务已结束")
-            transition(c,jid,"cancelled" if s=="queued" else "stopping")
+            transition(c, jid, "cancelled" if s == "queued" else "stopping")
+            if s == "queued":
+                release_unsubmitted(c, jid)
+        elif action == "clear":
+            # Legacy frontend shortcut for recording zero. Execution remains unchanged.
+            settle(c, jid, 0, "用户人工确认未扣费")
         else:
-            check(s=="needs_reconcile","仅可人工核对不确定任务")
-            if action == "clear" and c.execute("SELECT 1 FROM credit_ledger WHERE job_id=?", (jid,)).fetchone():
-                settle(c, jid, 0, "用户人工确认未扣费")
-            else:
-                transition(c, jid, "cleared" if action=="clear" else "accounted", "人工核对")
-            event(c,pid,"人工核对 "+action,jid)
+            raise HTTPException(409, "请使用账单结算入口。记账不会改变任务执行状态。")
     return {"ok":True}
 
 

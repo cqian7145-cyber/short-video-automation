@@ -10,7 +10,7 @@ from contextlib import contextmanager
 import time
 from pathlib import Path
 
-from .db import asset, check, path, reserved
+from .db import asset, check, path, reserved, PENDING_STATES, PENDING_PLACEHOLDERS
 from .processes import run_child
 
 LOCK = threading.Lock()
@@ -191,9 +191,10 @@ def gate(c,pid,p,data,exclude=""):
     check(p["model"] in data["models"],"模型未在 CLI 清单中找到")
     mode = next((m for m in data["modes"] if m["mode"]==p["mode"]),None)
     check(mode and (len(p["frames"])<2 or mode["end"]),"当前 CLI 缺少所需参数或首尾帧支持")
-    check(not c.execute("""SELECT 1 FROM jobs WHERE id!=? AND kind LIKE 'flow_%'
-          AND state IN ('queued','checking','running','stopping','needs_reconcile')""",(exclude,)).fetchone(),
-          "有生成任务未结束或待核对")
+    pending = c.execute(f"""SELECT 1 FROM jobs WHERE id!=? AND kind LIKE 'flow_%'
+                             AND state IN ({PENDING_PLACEHOLDERS}) LIMIT 1""",
+                         (exclude, *PENDING_STATES)).fetchone()
+    check(not pending, "有生成任务未结束或待核对")
     if p["mode"]!="t2i":
         check(p["duration"] in (4,6,8),"单镜头仅开放 4、6、8 秒")
         check(data["balance"] is not None and 0<p["cap"]<=data["balance"],"余额未知、余额不足或上限未设置")

@@ -100,7 +100,7 @@ function Studio(){
   await poll(pid)
  }
  async function control(id,action){
-  if(!confirm(action==='cancel'?'停止本地任务？已提交的 Flow 任务仍可能收费。':'已在 Flow 账户核实该任务的最终费用？该操作会解除锁定。'))return
+  if(!confirm(action==='cancel'?'停止本地任务？已提交的 Flow 任务仍可能收费。':'已核实该任务的费用？记账不会解除执行锁定。'))return
   await api('p/'+pid+'/jobs/'+id+'/'+action,{})
   await poll(pid)
  }
@@ -136,14 +136,15 @@ function Studio(){
  {panel&&<div className="dock"><div className="line"><h3>任务与运行记录</h3><button onClick={()=>dock(false)}><X/></button></div>
  {jobs.map(j=><div key={j.id} className="bar job"><small>{new Date(j.created*1000).toLocaleTimeString()}</small><b>{j.kind}　{j.payload.code}</b><span className={j.state}>{j.state}</span>{j.note}
  {['queued','checking','running'].includes(j.state)&&<button onClick={()=>control(j.id,'cancel')}>取消</button>}
- {j.state==='needs_reconcile'&&<><strong>请先核对 Flow 媒体和账单，勿重复提交</strong><button onClick={()=>control(j.id,'clear')}>确认未扣费</button><button onClick={()=>control(j.id,'account')}>保留预算占用</button></>}
- {j.billing?.state==='unknown'&&['succeeded','needs_reconcile','accounted'].includes(j.state)&&
+ {['needs_reconcile','awaiting_asset'].includes(j.state)&&
+   <strong>{j.state==='awaiting_asset'?'远端已生成，等待登记素材':'远端执行待核对，禁止重复提交'}</strong>}
+ {j.billing?.state==='unknown'&&['succeeded','failed','needs_reconcile','awaiting_asset'].includes(j.state)&&
    <button onClick={()=>settleJob(j.id)}>登记实际扣费</button>}
  {j.billing?.state==='settled'&&<small>人工核对 {j.billing.charged} 积分</small>}
- {['needs_reconcile','accounted'].includes(j.state)&&j.result.media_id&&
+ {['needs_reconcile','awaiting_asset'].includes(j.state)&&j.result.media_id&&
    <button onClick={()=>checkRemote(j.id)}>只读核对 Flow</button>}
  {j.result.remote_check&&<small>Flow 状态 {j.result.remote_check.status}</small>}
- {['needs_reconcile','accounted'].includes(j.state)&&j.result.outcome==='completed'&&
+ {['needs_reconcile','awaiting_asset'].includes(j.state)&&(j.result.outcome==='completed'||j.result.remote_check?.status==='generated')&&
    <button onClick={()=>restoreJob(j.id)}>恢复本地素材</button>}
  {j.result.asset&&<button onClick={()=>{if(j.payload.shot)select(j.payload.shot);go(j.kind==='export'?'交付':['flow_image','extract'].includes(j.kind)?'资产':'选片');dock(false)}}>查看结果</button>}
  <details><summary>记录</summary><pre>{JSON.stringify(j,null,2)}</pre></details></div>)}

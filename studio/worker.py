@@ -4,7 +4,8 @@ import threading
 import time
 
 from . import flow, media
-from .db import db, path, check, one, project, transition, recover, merge_receipt, credit_value
+from .db import (db, path, check, one, project, transition, recover, merge_receipt, credit_value,
+                 reserve_possible_charge, release_unsubmitted)
 from .processes import ChildCancelled, run_child
 
 STOP = threading.Event()
@@ -87,10 +88,11 @@ def register_download(c, pid, jid, kind, payload, file):
 
 def recover_download(c, pid, jid):
     row = one(c, "SELECT * FROM jobs WHERE id=? AND pid=?", jid, pid)
-    check(row["state"] in {"needs_reconcile", "accounted"} and row["kind"] in {"flow_video", "flow_image"},
+    check(row["state"] in {"needs_reconcile", "awaiting_asset"} and row["kind"] in {"flow_video", "flow_image"},
           "此任务没有待恢复的 Flow 素材")
     receipt = json.loads(row["result"])
-    check(receipt.get("outcome") == "completed", "没有已保存的 CLI 完成凭证，请到 Flow 手动核对并导入")
+    completed = receipt.get("outcome") == "completed" or receipt.get("remote_check", {}).get("status") == "generated"
+    check(completed, "没有已保存的生成完成凭证，请到 Flow 手动核对并导入")
     kind = row["kind"]
     payload = json.loads(row["payload"])
     nodes = project(c, pid)["doc"]["nodes"]
@@ -145,6 +147,7 @@ def work():
                     mode = flow.gate(c, pid, payload, data, jid)
                     args = flow.command(payload, mode, folder)
                     transition(c, jid, "running")
+                    reserve_possible_charge(c, jid)
                 run(args)
                 file = select_download(folder, "video" if kind == "flow_video" else "image")
         elif kind == "mock":
@@ -173,6 +176,8 @@ def work():
                 reason = type(exc).__name__
             outcome = "needs_reconcile" if real and started else ("cancelled" if stopping else "failed")
             transition(c, jid, outcome, reason[:180], result)
+            if real and not started:
+                release_unsubmitted(c, jid)
     return True
 
 
