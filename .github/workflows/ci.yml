@@ -49,10 +49,11 @@ jobs:
           $beforeHash = (Get-FileHash -LiteralPath 'dist\index.html').Hash
           $beforeWritten = (Get-Item -LiteralPath 'dist\index.html').LastWriteTimeUtc
           try {
-            .\start.ps1 -NoBrowser
-            $api = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/system'
+            .\start.ps1 -NoBrowser -Port 8010
+            $api = Invoke-RestMethod -Uri 'http://127.0.0.1:8010/api/system'
+            if ((Get-Content -LiteralPath 'studio.pid' -Raw | ConvertFrom-Json).port -ne 8010) { throw 'Studio recorded the wrong port.' }
             if (-not $api.worker -or -not $api.instance -or $api.flow.enabled) { throw 'Studio API is not ready in Mock mode.' }
-            $page = Invoke-WebRequest -Uri 'http://127.0.0.1:8000' -UseBasicParsing
+            $page = Invoke-WebRequest -Uri 'http://127.0.0.1:8010' -UseBasicParsing
             if ($page.StatusCode -ne 200 -or $page.Content -notmatch 'id="root"') { throw 'Frontend failed to load.' }
             if ((Get-FileHash -LiteralPath 'dist\index.html').Hash -ne $beforeHash -or (Get-Item -LiteralPath 'dist\index.html').LastWriteTimeUtc -ne $beforeWritten) {
               throw 'Existing frontend was rebuilt.'

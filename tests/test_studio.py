@@ -22,6 +22,7 @@ def film():
 
 @pytest.fixture
 def client(tmp_path,monkeypatch):
+    monkeypatch.delenv("STUDIO_PORT", raising=False)
     monkeypatch.setattr(db,"ROOT",tmp_path)
     monkeypatch.setattr(flow,"BIN",None)
     monkeypatch.setattr(flow,"ENABLED",False)
@@ -55,6 +56,21 @@ def test_version_and_origin(client):
     assert client.put(p+"?rev=1",json=f).status_code==409
     f["nodes"][-1]["scene"]="missing"
     assert client.put(p+"?rev=2",json=f).status_code==400
+
+
+def test_custom_port_allows_same_origin_writes_only(client, monkeypatch):
+    monkeypatch.setenv("STUDIO_PORT", "8010")
+    origin = "http://127.0.0.1:8010"
+    assert client.post("/api/projects", json=film()).status_code == 403
+    assert client.post("/api/projects", json=film(),
+                       headers={"Origin": origin, "X-Studio": ""}).status_code == 403
+    assert client.post("/api/projects", json=film(),
+                       headers={"Origin": "http://example.com:8010"}).status_code == 403
+    created = client.post("/api/projects", json=film(), headers={"Origin": origin})
+    assert created.status_code == 200, created.text
+    path = "/api/p/" + created.json()["id"]
+    saved = client.put(path + "?rev=1", json=film(), headers={"Origin": origin})
+    assert saved.json()["rev"] == 2
 
 
 def test_real_jobs_disabled_and_no_ticket(client):

@@ -19,9 +19,10 @@
 | 强制重建项目虚拟环境，复用现有前端 | `.\start.ps1 -RebuildVenv` |
 | 前端源码变更后重建 | `.\start.ps1 -BuildFrontend` |
 | 启动但不打开浏览器 | `.\start.ps1 -NoBrowser` |
+| 指定端口 | `.\start.ps1 -Port 8010` |
 | 停止 | `.\stop.ps1` |
 
-后端导入或启动失败时，终端会显示报错。若需回看后台进程日志，运行 `Get-Content .\studio.err.log -Encoding UTF8 -Tail 60`。端口 8000 被占用时请先结束占用它的程序。启动脚本会在读到自己启动的进程返回的健康检查后才宣布就绪。
+后端导入或启动失败时，终端会显示报错。若需回看后台进程日志，运行 `Get-Content .\studio.err.log -Encoding UTF8 -Tail 60`。默认端口为 8000。若已被其他程序占用，可用 `-Port 8010` 启动，访问 [8010 上的工作台](http://127.0.0.1:8010)。停止当前工作台仍用 `.\stop.ps1`。启动脚本会在读到自己启动的进程返回的健康检查后才宣布就绪。
 
 项目数据库、用户素材与导出默认保存在 `~/FilmStudio/workspace`。通过 .env 的 STUDIO_ROOT 自定义。升级虚拟环境会保留这些数据。备份前关闭服务，并复制整个素材目录与数据库。
 

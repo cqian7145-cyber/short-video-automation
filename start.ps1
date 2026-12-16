@@ -2,10 +2,13 @@ param(
     [switch]$SkipInstall,
     [switch]$NoBrowser,
     [switch]$RebuildVenv,
-    [switch]$BuildFrontend
+    [switch]$BuildFrontend,
+    [ValidateRange(1, 65535)]
+    [int]$Port = 8000
 )
 
 $ErrorActionPreference = 'Stop'
+$baseUrl = "http://127.0.0.1:$Port"
 Set-StrictMode -Version 2.0
 . (Join-Path $PSScriptRoot 'scripts\studio-process.ps1')
 
@@ -51,8 +54,8 @@ try {
     if (Test-Path -LiteralPath $pidFile) { Remove-Item -LiteralPath $pidFile }
 
     $listeners = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
-    if ($listeners | Where-Object { $_.Port -eq 8000 -and $_.Address.ToString() -in @('0.0.0.0', '127.0.0.1', '::') }) {
-        throw 'Port 8000 is already in use. Stop the program using it before starting Studio.'
+    if ($listeners | Where-Object { $_.Port -eq $Port -and $_.Address.ToString() -in @('0.0.0.0', '127.0.0.1', '::') }) {
+        throw "Port $Port is already in use. Choose an available port with -Port."
     }
 
     $pythonMinor = (Get-Content -LiteralPath '.python-version' -Encoding UTF8 -Raw).Trim()
@@ -107,20 +110,23 @@ try {
 
     $instance = [guid]::NewGuid().ToString('N')
     $oldInstance = [Environment]::GetEnvironmentVariable('STUDIO_INSTANCE_ID', 'Process')
+    $oldPort = [Environment]::GetEnvironmentVariable('STUDIO_PORT', 'Process')
     try {
         [Environment]::SetEnvironmentVariable('STUDIO_INSTANCE_ID', $instance, 'Process')
-        $launcher = Start-Process -FilePath $python -ArgumentList '-u', '-X', 'utf8', '-m', 'uvicorn', 'studio.api:app', '--host', '127.0.0.1', '--port', '8000' -WorkingDirectory $root -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
+        [Environment]::SetEnvironmentVariable('STUDIO_PORT', [string]$Port, 'Process')
+        $launcher = Start-Process -FilePath $python -ArgumentList '-u', '-X', 'utf8', '-m', 'uvicorn', 'studio.api:app', '--host', '127.0.0.1', '--port', ([string]$Port) -WorkingDirectory $root -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
     } finally {
         [Environment]::SetEnvironmentVariable('STUDIO_INSTANCE_ID', $oldInstance, 'Process')
+        [Environment]::SetEnvironmentVariable('STUDIO_PORT', $oldPort, 'Process')
     }
     $launcherIdentity = Get-StudioProcessIdentity -Process $launcher
-    $record = [ordered]@{ launcher = $launcherIdentity; server = $null }
+    $record = [ordered]@{ launcher = $launcherIdentity; server = $null; port = $Port }
     $record | ConvertTo-Json -Compress -Depth 3 | Set-Content -LiteralPath $pidFile -Encoding Ascii
 
     $ready = $false
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     while (-not $launcher.HasExited -and $clock.Elapsed.TotalSeconds -lt 45) {
-        try { $health = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/system' -TimeoutSec 2 -ErrorAction Stop } catch { $health = $null }
+        try { $health = Invoke-RestMethod -Uri "$baseUrl/api/system" -TimeoutSec 2 -ErrorAction Stop } catch { $health = $null }
         if ($health -and $health.PSObject.Properties['instance'] -and $health.instance -eq $instance -and $health.worker) {
             $server = Get-Process -Id ([int]$health.pid) -ErrorAction Stop
             $serverIdentity = Get-StudioProcessIdentity -Process $server
@@ -157,5 +163,5 @@ try {
 }
 if ($failure) { throw $failure }
 
-Write-Host 'Studio running at http://127.0.0.1:8000'
-if (-not $NoBrowser) { Start-Process 'http://127.0.0.1:8000' }
+Write-Host "Studio running at $baseUrl"
+if (-not $NoBrowser) { Start-Process $baseUrl }

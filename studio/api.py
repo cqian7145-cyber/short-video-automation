@@ -52,7 +52,9 @@ app.add_middleware(TrustedHostMiddleware,allowed_hosts=["127.0.0.1","localhost",
 @app.middleware("http")
 async def guard(request:Request,call_next):
     if request.method not in ("GET","HEAD"):
-        if request.headers.get("origin")!="http://127.0.0.1:8000" or request.headers.get("x-studio")!="1":
+        port = os.getenv("STUDIO_PORT", "8000")
+        local_origin = f"http://127.0.0.1:{port}"
+        if request.headers.get("origin") != local_origin or request.headers.get("x-studio") != "1":
             return JSONResponse({"detail":"仅允许工作台本地写入"},403)
     response = await call_next(request)
     response.headers["X-Content-Type-Options"]="nosniff"
