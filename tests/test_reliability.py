@@ -217,3 +217,18 @@ def test_remote_check_requires_verified_profile_and_read_only_flags(tmp_path, mo
     monkeypatch.setattr(flow, "call", lambda *args: "--output --profile")
     with pytest.raises(ValueError, match="远程只读"):
         flow.check_media_status("fixture-media", "fixture-profile")
+
+def test_recovery_rejects_a_removed_target_shot(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "ROOT", tmp_path)
+    db.init()
+    with db.db(True) as conn:
+        conn.execute("INSERT INTO projects VALUES('project',1,'{\"nodes\":[]}',0)")
+        db.queue(conn, "project", "flow_video", {"shot": "removed", "cap": 8}, "job")
+        db.transition(conn, "job", "checking")
+        db.transition(conn, "job", "running")
+        db.merge_receipt(conn, "job", {"outcome": "completed", "media_id": "fixture"})
+        db.transition(conn, "job", "needs_reconcile")
+        db.settle(conn, "job", 3, "核对测试账单")
+        with pytest.raises(ValueError, match="原镜头已移除"):
+            worker.recover_download(conn, "project", "job")
+        assert db.reserved(conn, "project") == 3

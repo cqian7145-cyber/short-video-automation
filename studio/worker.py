@@ -92,8 +92,12 @@ def recover_download(c, pid, jid):
     receipt = json.loads(row["result"])
     check(receipt.get("outcome") == "completed", "没有已保存的 CLI 完成凭证，请到 Flow 手动核对并导入")
     kind = row["kind"]
+    payload = json.loads(row["payload"])
+    nodes = project(c, pid)["doc"]["nodes"]
+    check(any(node["id"] == payload.get("shot") and node["type"] == "shot" for node in nodes),
+          "任务原镜头已移除，请手动导入素材")
     file = select_download(path(pid, "jobs", jid), "video" if kind == "flow_video" else "image")
-    aid = register_download(c, pid, jid, kind, json.loads(row["payload"]), file)
+    aid = register_download(c, pid, jid, kind, payload, file)
     transition(c, jid, "succeeded", "已重新登记本地素材；保留费用记录", {"asset": aid})
     return aid
 
