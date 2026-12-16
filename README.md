@@ -4,16 +4,26 @@
 
 ## Windows 启动
 
-准备 Python 3.11+、Node.js 22.12+，以及 PATH 中的 FFmpeg 和 FFprobe。若 FFmpeg 放在其他位置，可通过 .env 配置其绝对路径。请使用带 libx264 的 FFmpeg 构建。如需烧录字幕，FFmpeg 还需提供 subtitles 滤镜。
+使用 PowerShell 打开仓库根目录。准备 PATH 中的 `uv`，启动脚本会用它安装 Python 3.12 并创建项目自己的 `.venv`。已有 `dist/index.html` 时直接复用。首次构建前端或显式重新构建时需要 Node.js 22.12+。模拟生成和导出需要带 libx264 的 FFmpeg 与 FFprobe。需要烧录字幕时还需 FFmpeg 的 subtitles 滤镜。
 
 ```powershell
 .\doctor.ps1
 .\start.ps1
 ```
 
-启动脚本首次安装项目依赖并构建界面，然后打开 [本地工作台](http://127.0.0.1:8000)。下次无需重装时可以用 `.\start.ps1 -SkipInstall`。关闭工作台服务使用 `.\stop.ps1`。启动失败时查看 studio.err.log。
+打开 [本地工作台](http://127.0.0.1:8000)。启动脚本会核验 `.venv` 的 Python 小版本。如果之前由 `py -3` 创建了 Python 3.14 环境，脚本会将旧环境改名保留，再用 uv 创建 Python 3.12 环境。安装目标明确指向项目的 `.venv\Scripts\python.exe`。当前激活的 Conda 环境可以保持原样。
 
-项目数据库、用户素材与导出默认保存在 `~/FilmStudio/workspace`。通过 .env 的 STUDIO_ROOT 自定义。备份前关闭服务，并复制整个素材目录与数据库。不要把素材目录加入 Git。
+| 操作 | 命令 |
+| --- | --- |
+| 使用当前依赖和前端产物快速启动 | `.\start.ps1 -SkipInstall` |
+| 强制重建项目虚拟环境，复用现有前端 | `.\start.ps1 -RebuildVenv` |
+| 前端源码变更后重建 | `.\start.ps1 -BuildFrontend` |
+| 启动但不打开浏览器 | `.\start.ps1 -NoBrowser` |
+| 停止 | `.\stop.ps1` |
+
+后端导入或启动失败时，终端会显示报错。若需回看后台进程日志，运行 `Get-Content .\studio.err.log -Encoding UTF8 -Tail 60`。端口 8000 被占用时请先结束占用它的程序。启动脚本会在读到自己启动的进程返回的健康检查后才宣布就绪。
+
+项目数据库、用户素材与导出默认保存在 `~/FilmStudio/workspace`。通过 .env 的 STUDIO_ROOT 自定义。升级虚拟环境会保留这些数据。备份前关闭服务，并复制整个素材目录与数据库。
 
 ## 第一次制作
 

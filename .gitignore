@@ -13,3 +13,5 @@ workspace/
 *.pid
 test-results/
 playwright-report/
+.venv.backup-*/
+.studio-launch.lock

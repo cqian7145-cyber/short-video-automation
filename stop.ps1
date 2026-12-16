@@ -1,14 +1,20 @@
 $ErrorActionPreference = 'Stop'
-$pidFile = Join-Path $PSScriptRoot 'studio.pid'
-if (-not (Test-Path -LiteralPath $pidFile)) { Write-Host 'Studio PID file is absent.'; return }
-$studioId = [int](Get-Content -LiteralPath $pidFile)
-$studioProcess = Get-CimInstance Win32_Process -Filter "ProcessId=$studioId"
-if ($studioProcess -and $studioProcess.CommandLine -notmatch 'uvicorn\s+studio\.api:app') {
-    throw 'The saved PID is now used by another process.'
+. (Join-Path $PSScriptRoot 'scripts\studio-process.ps1')
+$root = (Get-Item -LiteralPath $PSScriptRoot).FullName
+$launchLock = Enter-StudioLaunchLock -Root $root
+try {
+    $pidFile = Join-Path $root 'studio.pid'
+    if (-not (Test-Path -LiteralPath $pidFile)) {
+        Write-Host 'Studio PID file is absent.'
+        return
+    }
+    $record = Read-StudioPidFile -Path $pidFile
+    if ($record) {
+        Stop-StudioProcessTree -Identity $record.launcher
+        Stop-StudioProcessTree -Identity $record.server
+    }
+    Remove-Item -LiteralPath $pidFile
+    Write-Host 'Studio stopped. In-flight Flow jobs may require reconciliation after restarting.'
+} finally {
+    $launchLock.Dispose()
 }
-if ($studioProcess) {
-    Stop-Process -Id $studioId
-    Wait-Process -Id $studioId -Timeout 10 -ErrorAction SilentlyContinue
-}
-Remove-Item -LiteralPath $pidFile
-Write-Host 'Studio stopped. In-flight Flow jobs will be flagged for reconciliation on restart.'

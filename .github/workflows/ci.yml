@@ -21,3 +21,46 @@ jobs:
       - run: python -m pytest -q
       - run: npx playwright install --with-deps chromium
       - run: npm run e2e
+  windows-startup:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: astral-sh/setup-uv@v6
+      - name: Build frontend once
+        run: |
+          npm.cmd install --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm.cmd run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify PowerShell 5.1 startup repairs the project environment
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          uv python install 3.14
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv venv --python 3.14 .venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:ALLOW_FLOW = '0'
+          $env:STUDIO_ROOT = Join-Path $env:RUNNER_TEMP 'film-studio-ci'
+          $beforeHash = (Get-FileHash -LiteralPath 'dist\index.html').Hash
+          $beforeWritten = (Get-Item -LiteralPath 'dist\index.html').LastWriteTimeUtc
+          try {
+            .\start.ps1 -NoBrowser
+            $api = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/system'
+            if (-not $api.worker -or -not $api.instance -or $api.flow.enabled) { throw 'Studio API is not ready in Mock mode.' }
+            $page = Invoke-WebRequest -Uri 'http://127.0.0.1:8000' -UseBasicParsing
+            if ($page.StatusCode -ne 200 -or $page.Content -notmatch 'id="root"') { throw 'Frontend failed to load.' }
+            if ((Get-FileHash -LiteralPath 'dist\index.html').Hash -ne $beforeHash -or (Get-Item -LiteralPath 'dist\index.html').LastWriteTimeUtc -ne $beforeWritten) {
+              throw 'Existing frontend was rebuilt.'
+            }
+            if (-not (Get-ChildItem -Directory -Filter '.venv.backup-*')) { throw 'Old .venv backup is missing.' }
+            .\.venv\Scripts\python.exe -m pytest -q
+            if ($LASTEXITCODE -ne 0) { throw 'Backend tests failed.' }
+          } finally {
+            .\stop.ps1
+          }
+          if (Test-Path -LiteralPath 'studio.pid') { throw 'PID file leaked after stop.' }

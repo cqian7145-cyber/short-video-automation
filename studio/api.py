@@ -1,4 +1,5 @@
 import json
+import os
 import time
 import threading
 from contextlib import asynccontextmanager
@@ -66,7 +67,8 @@ async def invalid(req,exc):
 
 @app.get("/api/system")
 def system():
-    return dict(**TOOLS,flow=flow.CACHE,root=str(ROOT),worker=not worker.STOP.is_set())
+    return dict(**TOOLS, flow=flow.CACHE, root=str(ROOT), worker=not worker.STOP.is_set(),
+                instance=os.getenv("STUDIO_INSTANCE_ID"), pid=os.getpid())
 
 
 @app.post("/api/refresh")
