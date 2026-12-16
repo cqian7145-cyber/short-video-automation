@@ -93,7 +93,7 @@ try {
         if ((Get-ProjectPythonMinor -Executable $python) -ne $pythonMinor) {
             throw 'The project virtual environment did not validate as Python 3.12.'
         }
-        Invoke-StudioTool $uv.Source @('pip', 'install', '--python', $python, '-r', 'requirements.txt') 'Could not install Studio dependencies'
+        Invoke-StudioTool $uv.Source @('pip', 'sync', '--python', $python, 'requirements.lock') 'Could not install Studio dependencies'
     }
     Invoke-StudioTool $python @('-X', 'utf8', '-m', 'studio.preflight') 'Studio backend import failed. Read the Python traceback above'
 
@@ -101,7 +101,7 @@ try {
     if ($BuildFrontend -or -not (Test-Path -LiteralPath $index -PathType Leaf)) {
         if ($SkipInstall) { throw 'dist\index.html is missing. Run .\start.ps1 without -SkipInstall to build the frontend.' }
         $npm = Get-Command npm.cmd -CommandType Application -ErrorAction Stop | Select-Object -First 1
-        Invoke-StudioTool $npm.Source @('install', '--no-audit', '--no-fund') 'Frontend dependency installation failed'
+        Invoke-StudioTool $npm.Source @('ci', '--no-audit', '--no-fund') 'Frontend dependency installation failed'
         Invoke-StudioTool $npm.Source @('run', 'build') 'Frontend build failed'
     } else {
         Write-Host 'Reusing existing dist\index.html.'

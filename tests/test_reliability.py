@@ -183,3 +183,10 @@ def test_fake_cli_timeout_and_invalid_output(tmp_path):
     response = run_child([sys.executable, str(script), "invalid", str(log)], timeout=5)
     assert response.exit_code == 0
     assert flow.decode(response.stdout) == {}
+
+def test_preflight_snapshot_rejects_changed_cli_contract(client, monkeypatch, tmp_path):
+    log = configure_fake(monkeypatch, tmp_path, "success")
+    path, ticket = ready_project(client)
+    monkeypatch.setattr(flow, "CACHE", {**flow.CACHE, "version": "changed"})
+    assert client.post(path + f"/confirm/{ticket}?accept=true").status_code == 400
+    assert not log.exists()

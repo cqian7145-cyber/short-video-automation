@@ -49,6 +49,7 @@
 ## 开发验证
 
 ```powershell
+npm.cmd ci
 npm.cmd run build
 npm.cmd test
 .\.venv\Scripts\python.exe -m pytest -q
@@ -58,6 +59,8 @@ npm.cmd run e2e
 ```
 
 端到端测试启动独立临时工作区并关闭 Flow，默认监听 8011，可设置 STUDIO_E2E_PORT。没有 FFmpeg 时，后端 MP4 测试会明确跳过。
+
+依赖按 `package-lock.json` 和 `requirements.lock` 安装。需要更新依赖时，从 `package.json` 和 `requirements.txt` 重新解析锁文件，再运行两平台测试。
 
 ## 当前边界
 

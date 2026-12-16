@@ -15,8 +15,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      - run: python -m pip install -r requirements.txt
-      - run: npm install --no-audit --no-fund
+      - run: python -m pip install -r requirements.lock
+      - run: npm ci --no-audit --no-fund
       - run: npm run build && npm test
       - run: python -m pytest -q
       - run: npx playwright install --with-deps chromium
@@ -32,7 +32,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - name: Build frontend once
         run: |
-          npm.cmd install --no-audit --no-fund
+          npm.cmd ci --no-audit --no-fund
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm.cmd run build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -50,6 +50,7 @@ jobs:
           $beforeWritten = (Get-Item -LiteralPath 'dist\index.html').LastWriteTimeUtc
           try {
             .\start.ps1 -NoBrowser -Port 8010
+            .\status.ps1
             $api = Invoke-RestMethod -Uri 'http://127.0.0.1:8010/api/system'
             if ((Get-Content -LiteralPath 'studio.pid' -Raw | ConvertFrom-Json).port -ne 8010) { throw 'Studio recorded the wrong port.' }
             if (-not $api.worker -or -not $api.instance -or $api.flow.enabled) { throw 'Studio API is not ready in Mock mode.' }
@@ -65,18 +66,3 @@ jobs:
             .\stop.ps1
           }
           if (Test-Path -LiteralPath 'studio.pid') { throw 'PID file leaked after stop.' }
-  lock-candidates:
-    if: github.ref_name == 'stability-v1-1'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - uses: astral-sh/setup-uv@v6
-      - run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
-      - run: uv pip compile --universal --python-version 3.12 --output-file requirements.lock requirements.txt
-      - name: Print public dependency lockfiles for review
-        run: |
-          python3 -c 'import base64,pathlib,textwrap; [(print("LOCKBEGIN "+name), print("\n".join("LOCK:" + line for line in textwrap.wrap(base64.b64encode(pathlib.Path(name).read_bytes()).decode(), 800))), print("LOCKEND "+name)) for name in ("package-lock.json", "requirements.lock")]'

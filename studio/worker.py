@@ -53,15 +53,17 @@ def record_cli_response(jid, response):
                         lambda v: credit_value(v) is not None)
     charged = flow.first(reply, ("credits_charged", "charged_credits"),
                          lambda v: credit_value(v) is not None)
-    uncertain = any(flow.items(reply, ("error",))) or any(
-        value in ("maybe", "unconfirmed", "failed", "pending")
-        for value in flow.items(reply, ("charged", "status", "state"))
-    )
+    state_values = {value.strip().lower() for value in flow.items(reply, ("charged", "status", "state"))
+                    if isinstance(value, str)}
+    uncertain = any(flow.items(reply, ("error",))) or bool(state_values & {
+        "maybe", "unconfirmed", "failed", "pending", "queued", "running",
+        "processing", "in_progress", "cancelled", "error",
+    })
     if response.exit_code:
         outcome = "cli_exit"
     elif not isinstance(reply, (dict, list)) or not reply:
         outcome = "invalid_response"
-    elif uncertain:
+    elif uncertain or not (media_id or state_values & {"completed", "succeeded", "success"}):
         outcome = "unconfirmed"
     else:
         outcome = "completed"

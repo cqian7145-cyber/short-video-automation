@@ -173,9 +173,20 @@ def snapshot(c,pid,doc,shot,mode):
                 profile=PROFILE or "CLI 默认",cap=doc["cap"] if mode!="t2i" else 0)
 
 
+def capability_snapshot(payload, data):
+    return {
+        "version": data.get("version"),
+        "host": data.get("host"),
+        "profile": data.get("profile"),
+        "mode": next((mode for mode in data.get("modes", []) if mode["mode"] == payload["mode"]), None),
+    }
+
+
 def gate(c,pid,p,data,exclude=""):
     check(ENABLED,"请在 .env 中明确开启 ALLOW_FLOW 并重启")
     check(data["status"]=="已认证","登录状态未确认")
+    if "contract" in p:
+        check(p["contract"] == capability_snapshot(p, data), "Flow CLI 会话或能力发生变化，请重新预检")
     check(p["remote"] and not p["remote"].startswith("-"),"请在项目页填写已有 Flow Project ID")
     check(p["model"] in data["models"],"模型未在 CLI 清单中找到")
     mode = next((m for m in data["modes"] if m["mode"]==p["mode"]),None)

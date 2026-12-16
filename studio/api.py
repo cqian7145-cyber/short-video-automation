@@ -243,7 +243,8 @@ def plan(pid:ID,t:Task,request:Request):
             p.update(cap=0,model="Mock")
             return queue(c,pid,"mock",p)
         flow.gate(c,pid,p,data)
-        p.update(balance=data["balance"],version=data["version"],rev=t.rev)
+        p.update(balance=data["balance"], version=data["version"], rev=t.rev,
+                 contract=flow.capability_snapshot(p, data))
         ticket = uid()
         c.execute("DELETE FROM tickets WHERE expires<? OR pid=?",(time.time(),pid))
         c.execute("INSERT INTO tickets VALUES(?,?,?,?,?)",(ticket,pid,t.rev,dump(p),time.time()+120))
