@@ -1,0 +1,21 @@
+{
+  "name": "film-studio",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "test": "vitest run web/model.test.js",
+    "e2e": "playwright test tests/browser.spec.js"
+  },
+  "dependencies": {
+    "@xyflow/react": "^12.8.2",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1",
+    "lucide-react": "^0.539.0"
+  },
+  "devDependencies": {
+    "vite": "^7.1.7",
+    "vitest": "^3.2.6",
+    "@playwright/test": "^1.55.1"
+  }
+}

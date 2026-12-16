@@ -1,0 +1,21 @@
+import {test,expect} from '@playwright/test'
+
+test('导演台可保存镜头修改并完成模拟剪辑',async ({page})=>{
+ test.setTimeout(120_000)
+ await page.goto('http://127.0.0.1:8000')
+ await expect(page.getByText('临江仙 · 晏几道',{exact:true}).first()).toBeVisible()
+ await page.getByRole('button',{name:'分镜',exact:true}).click()
+ await page.getByRole('textbox',{name:'节点名'}).fill('月夜楼台 · 验收')
+ await expect(page.getByText('已保存',{exact:true})).toBeVisible()
+ await page.reload()
+ await page.getByRole('button',{name:'分镜',exact:true}).click()
+ await expect(page.getByRole('textbox',{name:'节点名'})).toHaveValue('月夜楼台 · 验收')
+ await page.getByRole('button',{name:'模拟生成 · 0 积分'}).click()
+ await page.getByRole('button',{name:'查看结果',exact:true}).first().click({timeout:45_000})
+ await page.getByRole('button',{name:'选用并加入时间线'}).click()
+ await page.getByRole('button',{name:'交付',exact:true}).click()
+ await page.getByRole('button',{name:'导出 MP4'}).click()
+ await expect(page.getByRole('button',{name:'查看结果'})).toHaveCount(2,{timeout:45_000})
+ await page.getByRole('button',{name:'查看结果'}).first().click()
+ await expect(page.getByRole('link',{name:'MP4',exact:true})).toBeVisible()
+})
