@@ -1,6 +1,6 @@
 import React,{useState,useRef} from 'react'
 import {ArrowUp,ArrowDown,Trash2,Upload,Play,Plus} from 'lucide-react'
-import {types,templates,edge,make,move,merge,seconds,handoff,download,create} from './model'
+import {types,templates,edge,make,move,merge,seconds,handoff,download,create,id} from './model'
 
 export function Select({value,on,options,label,empty}){
  return <label>{label}<select value={value??''} onChange={e=>on(e.target.value)}>{empty&&<option value="">{empty}</option>}{options.map(o=>Array.isArray(o)?<option key={o[0]} value={o[0]}>{o[1]}</option>:<option key={o}>{o}</option>)}</select></label>
@@ -8,16 +8,39 @@ export function Select({value,on,options,label,empty}){
 function Num({value,on,label,min=0,max=100000,step=1}){
  return <label>{label}<input type="number" min={min} max={max} step={step} value={value} onChange={e=>on(Number(e.target.value))}/></label>
 }
+function ImageGroup({label,values,images,on}){
+ return <div>
+ <Select label={label} value="" empty={values.length<8?'选择图片加入':'最多 8 张'}
+   options={values.length<8?images.filter(([aid])=>!values.includes(aid)):[]}
+   on={aid=>{if(aid)on([...values,aid])}}/>
+ {values.map(aid=><div key={aid} className="row">
+   <span>{images.find(([key])=>key===aid)?.[1]||aid}</span>
+   <button onClick={()=>on(values.filter(value=>value!==aid))}>移除参考图</button>
+ </div>)}
+ </div>
+}
+
 export function Inspector({d,active:n,edit,assets,plan,system,go,url,jobs}){
  if(!n)return <aside>在画布或分镜中选择一个节点</aside>
  const update=fn=>edit(v=>fn(v.nodes.find(a=>a.id===n.id),v))
  const images=assets.filter(a=>a.kind==='image').map(a=>[a.id,a.name+' · '+a.id.slice(0,5)])
- const modes=system.flow.modes.map(m=>m.mode)
  const model=n.fields.模型
- const flowOK=system.flow.enabled&&system.flow.status==='已认证'&&system.flow.models.includes(model)&&d.remote
+ const flowOK=system.flow.enabled&&system.flow.status==='已认证'&&!!d.remote
  const video=n.frame?'i2v':'t2v'
- const ready=flowOK&&modes.includes(video)&&(!n.frame||d.approvals.includes(n.frame))&&d.cap>0
+ const frameMode=n.frame?(n.end?'first_last':'first'):'none'
+ const aspect=n.aspect||d.aspect
+ const exact=(system.flow.capabilities||[]).filter(item=>item.aspect===aspect&&(
+   item.mode==='t2i'||(item.mode===video&&item.duration===n.duration&&item.frames===frameMode)))
+ const modelOptions=[...new Set(exact.map(item=>item.model))]
+ const ready=flowOK&&exact.some(item=>item.model===model&&item.mode===video)&&
+   (!n.frame||d.approvals.includes(n.frame))&&(!n.end||!!n.frame&&d.approvals.includes(n.end))&&d.cap>0
+ const imageReady=flowOK&&exact.some(item=>item.model===model&&item.mode==='t2i')
  const shot=n.type==='shot'
+ const consumers=new Set([n.id,n.scene,...d.edges.filter(link=>link.source===n.id&&link.label==='contains'&&
+   d.nodes.some(node=>node.id===link.target&&node.type==='generation')).map(link=>link.target)])
+ const characters=shot?d.nodes.filter(node=>node.type==='character'&&d.edges.some(link=>
+   ['uses_character','uses_reference'].includes(link.label)&&((link.source===node.id&&consumers.has(link.target))||
+   (link.target===node.id&&consumers.has(link.source))))):[]
  return <aside>
  <div className="line"><b>{types[n.type]}属性</b><small>{n.code}</small></div>
  <input aria-label="节点名" className="title" value={n.title} onChange={e=>update((a,v)=>{a.title=e.target.value;if(a.type==='project')v.title=a.title})}/>
@@ -30,12 +53,34 @@ export function Inspector({d,active:n,edit,assets,plan,system,go,url,jobs}){
  <Select value={n.frame} empty="未设置" options={images} label={shot?'首帧':'参考图'} on={val=>update(a=>a.frame=val||null)}/>
  {n.frame&&<img src={url(n.frame)}/>}
  </>}
+ {['character','location','prop'].includes(n.type)&&
+ <ImageGroup label="参考图组" values={n.reference_images||[]} images={images}
+   on={list=>update(node=>{node.reference_images=list})}/>}
+ {n.type==='character'&&<details><summary>服装版本</summary>
+ {(n.costumes||[]).map(variant=>{const set=change=>update(node=>change(node.costumes.find(c=>c.id===variant.id)))
+  return <div key={variant.id} className="panel">
+   <label>名称<input value={variant.title} onChange={e=>set(c=>{c.title=e.target.value})}/></label>
+   <label>外观说明<textarea value={variant.description} onChange={e=>set(c=>{c.description=e.target.value})}/></label>
+   <ImageGroup label="服装参考图" values={variant.reference_images} images={images}
+    on={list=>set(c=>{c.reference_images=list})}/>
+   <button disabled={d.nodes.some(node=>node.character_costumes?.[n.id]===variant.id)} onClick={()=>
+    update(node=>{node.costumes=node.costumes.filter(c=>c.id!==variant.id)})}>删除未引用版本</button>
+  </div>})}
+ <button disabled={(n.costumes||[]).length>=16} onClick={()=>update(node=>{
+  node.costumes=[...(node.costumes||[]),{id:id(),title:'新服装',description:'',reference_images:[]}]
+ })}>新增服装</button></details>}
  {shot&&<>
+ {characters.map(character=><Select key={character.id} label={character.title+' 的服装'}
+  empty="沿用人物描述" value={n.character_costumes?.[character.id]}
+  options={(character.costumes||[]).map(c=>[c.id,c.title])}
+  on={value=>update(node=>{node.character_costumes||={};if(value)node.character_costumes[character.id]=value
+   else delete node.character_costumes[character.id]})}/>)}
+ {characters.length>0&&<small>人物参考图保留在项目和生成凭证中。当前适配器只把明确选择的首尾帧作为图像提交。</small>}
  <Select value={n.end} empty="可选" options={images} label="尾帧" on={val=>update(a=>a.end=val||null)}/>
  <button onClick={()=>go('资产')}>导入 / 审核关键帧</button>
- <Select label="CLI 报告的模型" empty="请选择模型" options={system.flow.models} value={model} on={val=>update(a=>a.fields.模型=val)}/>
+ <Select label="当前参数下有验证记录的模型" empty="请选择模型" options={modelOptions} value={model} on={val=>update(a=>a.fields.模型=val)}/>
  {!ready&&<small>真实生成需启用 Flow，验证 CLI 能力、模型、项目 ID、积分上限并审核所用帧。可在设置中检查。</small>}
- <div className="row"><button disabled={!flowOK||!modes.includes('t2i')} onClick={()=>plan('t2i')}>生成图片</button><button disabled={!ready} onClick={()=>plan(video)}>视频预检</button></div>
+ <div className="row"><button disabled={!imageReady} onClick={()=>plan('t2i')}>生成图片</button><button disabled={!ready} onClick={()=>plan(video)}>视频预检</button></div>
  <button className="primary" disabled={!system.ffmpeg||!system.ffprobe} onClick={()=>plan('mock')}><Play/>模拟生成 · 0 积分</button>
  <button onClick={()=>go('选片')}>查看候选版本</button>
  </>}
@@ -180,7 +225,10 @@ export function Settings({system,refresh}){
  <p>素材目录　{system.root}</p><p>FFmpeg　{system.ffmpeg?'可用':'缺失'}　 FFprobe　{system.ffprobe?'可用':'缺失'}</p>
  <p>CLI　{f.version||'未确认'}　{f.profile}　{f.status}　主机 {f.host||'未知'}</p><p>余额　{f.balance??'未知'}　{f.checked&&new Date(f.checked*1000).toLocaleString()}</p>
  <p>命令族　{f.commands?.join(' / ')||'待验证'}</p>
- <p>参数检查通过　{f.modes.map(m=>m.mode).join(' / ')||'无'}</p><p>模型清单　{f.models.join(' / ')||'未获取'}</p>
+ <p>CLI 帮助发现　{f.modes.map(m=>m.mode).join(' / ')||'无'}</p><p>CLI 报告模型　{f.models.join(' / ')||'未获取'}</p>
+ <p>本地能力记录　{{ready:'已匹配',missing:'文件未找到',invalid:'文件无效',mismatch:'版本、Host 或 Profile 不一致',no_matching_combination:'暂无与 CLI 匹配的组合'}[f.registry_state]||'待检测'}</p>
+ {(f.capabilities||[]).map(item=><p key={JSON.stringify(item)}>{item.model} · {item.mode} · {item.aspect}
+ {item.duration===null?'':' · '+item.duration+'s'} · {item.frames} · {item.unit==='image_quota'?'图片额度':'视频积分'} · {item.evidence_id} · {item.verified_at}</p>)}
  <button onClick={refresh}>重新进行只读检测</button></div>
  <p>真实生成{f.enabled?'已启用':'已关闭'}。修改项目目录的 .env 后重启。未确认的模型和命令保持禁用。若无法使用 CLI，可在 Flow 手动生成后导入视频。</p>
  <p>画布操作　拖动画布平移，滚轮缩放，Shift 框选。拖动节点端口连线，双击连线移除。右键打开节点操作。场景折叠后隐藏下属镜头。</p></section>

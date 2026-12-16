@@ -17,6 +17,7 @@ from .db import (
 )
 from . import flow, media, worker
 from .schema import Film, validate, ID
+from .canvas import EDGE_RULES, REVERSIBLE, creative_inputs, input_signature
 
 TOOLS = {}
 
@@ -89,6 +90,7 @@ def system(request: Request):
                   c.execute("SELECT state,COUNT(*) AS count FROM jobs GROUP BY state")}
     return dict(**TOOLS, flow=flow.CACHE, root=str(path()),
                 worker=progress["healthy"], worker_status=progress, queue=counts,
+                canvas_rules=EDGE_RULES, canvas_reversible=sorted(REVERSIBLE),
                 instance=os.getenv("STUDIO_INSTANCE_ID"), pid=os.getpid())
 
 
@@ -155,8 +157,22 @@ def activity(pid: ID):
         ledger = {row["job_id"]: dict(row) for row in c.execute(
             """SELECT l.* FROM credit_ledger l JOIN jobs j ON j.id=l.job_id WHERE j.pid=?""", (pid,)
         )}
+        document = project(c, pid)["doc"]
+        current_signatures = {}
         for r in c.execute("SELECT * FROM jobs WHERE pid=? ORDER BY created DESC",(pid,)):
-            jobs.append({**dict(r),"payload":json.loads(r["payload"]),
+            payload = json.loads(r["payload"])
+            signature = payload.get("input_signature")
+            is_stale = None
+            if r["state"] == "succeeded" and signature:
+                shot_id = payload["shot"]
+                if shot_id not in current_signatures:
+                    try:
+                        shot, context, links = creative_inputs(document, shot_id)
+                        current_signatures[shot_id] = input_signature(document, shot, context, links)
+                    except ValueError:
+                        current_signatures[shot_id] = None
+                is_stale = signature != current_signatures[shot_id]
+            jobs.append({**dict(r),"payload":payload, "input_stale":is_stale,
                          "result":json.loads(r["result"]),"billing":ledger.get(r["id"])})
         return dict(assets=assets,jobs=jobs,reserved=reserved(c,pid),events=[dict(x) for x in
             c.execute("SELECT * FROM events WHERE pid=? ORDER BY ts DESC LIMIT 80",(pid,))])

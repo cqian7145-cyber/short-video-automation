@@ -23,7 +23,9 @@ def configure_fake(monkeypatch, tmp_path, scenario):
     def inspect(tick=lambda: None):
         tick()
         data = dict(status="已认证", balance=40, models=["fixture-model"], version="test",
-                    modes=[dict(mode="t2v", output="--out-dir", end=False)])
+                    modes=[dict(mode="t2v", output="--out-dir", end=False)],
+                    capabilities=[dict(model="fixture-model", mode="t2v", aspect="16:9",
+                                       duration=4, frames="none", unit="video_credits")])
         monkeypatch.setattr(flow, "CACHE", data)
         return data
 

@@ -79,3 +79,37 @@ export async function api(path,body,method=body===undefined?'GET':'POST'){
  if(!r.ok)throw Error(Array.isArray(data.detail)?data.detail[0].loc.join('.')+' '+data.detail[0].msg:data.detail)
  return data
 }
+
+export function connectionIssue(doc, link, rules, reversible){
+ const nodes=new Map(doc.nodes.map(n=>[n.id,n]))
+ function normalize(e){
+  const source=nodes.get(e.source),target=nodes.get(e.target)
+  if(!source||!target||source.id===target.id)return null
+  const allowed=rules[e.label]||[]
+  if(allowed.some(([left,right])=>left===source.type&&right===target.type))return [source.id,target.id,e.label]
+  if(reversible.includes(e.label)&&allowed.some(([left,right])=>left===target.type&&right===source.type))
+   return [target.id,source.id,e.label]
+  return null
+ }
+ const candidate=normalize(link)
+ if(!candidate)return '这两类节点不支持此连线'
+ const [source,target,label]=candidate
+ if(label==='contains'&&nodes.get(target).type==='shot'&&nodes.get(target).scene!==source)
+  return '请先在镜头属性中修改所属场景'
+ const links=doc.edges.map(normalize).filter(Boolean)
+ if(links.some(e=>e[0]===source&&e[1]===target&&e[2]===label))return '已存在相同语义的连线'
+ const outgoing=new Map()
+ for(const [from,to] of links){
+  if(!outgoing.has(from))outgoing.set(from,[])
+  outgoing.get(from).push(to)
+ }
+ const pending=[target],visited=new Set()
+ while(pending.length){
+  const next=pending.pop()
+  if(next===source)return '这条连线会产生依赖循环'
+  if(visited.has(next))continue
+  visited.add(next)
+  pending.push(...(outgoing.get(next)||[]))
+ }
+ return ''
+}

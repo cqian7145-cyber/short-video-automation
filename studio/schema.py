@@ -2,6 +2,7 @@ from typing import Literal, Annotated
 from pydantic import BaseModel, Field, ConfigDict
 
 from .db import check, asset
+from .canvas import creative_inputs, validate_edges
 
 ID = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 Aspect = Literal["16:9", "9:16"]
@@ -10,6 +11,13 @@ Seconds = Annotated[float, Field(ge=0, le=3600)]
 
 class Model(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, str_max_length=16000)
+
+
+class Costume(Model):
+    id: ID
+    title: str = Field(min_length=1, max_length=120)
+    description: str = Field("", max_length=3000)
+    reference_images: list[ID] = Field(default_factory=list, max_length=8)
 
 
 class Node(Model):
@@ -29,6 +37,9 @@ class Node(Model):
     end: ID | None = None
     selected: ID | None = None
     aspect: Aspect | None = None
+    reference_images: list[ID] = Field(default_factory=list, max_length=8)
+    costumes: list[Costume] = Field(default_factory=list, max_length=16)
+    character_costumes: dict[ID, ID] = Field(default_factory=dict, max_length=20)
 
 
 class Edge(Model):
@@ -92,6 +103,9 @@ def validate(c, pid, f):
     check(len(nodes)==len(f.nodes), "重复节点")
     for kind in ("project","script","bible"):
         check(sum(n.type==kind for n in f.nodes)==1, "项目、剧本、视觉规范各需一份")
+    document = f.model_dump(mode="json")
+    node_data = {node["id"]: node for node in document["nodes"]}
+    validate_edges(node_data, document["edges"])
     codes = set()
     for n in f.nodes:
         if n.type in ("shot","scene"):
@@ -102,14 +116,28 @@ def validate(c, pid, f):
         for a in (n.frame,n.end):
             if a:
                 asset(c,pid,a,"image")
+        check(not n.reference_images or n.type in {"character", "location", "prop"}, "此节点不支持参考图组")
+        check(not n.costumes or n.type == "character", "服装版本只能归属人物")
+        check(len({costume.id for costume in n.costumes}) == len(n.costumes), "重复服装版本")
+        for aid in n.reference_images:
+            asset(c, pid, aid, "image")
+        for costume in n.costumes:
+            for aid in costume.reference_images:
+                asset(c, pid, aid, "image")
+        if n.character_costumes:
+            check(n.type == "shot", "仅镜头可指定人物服装")
+            _, context, _ = creative_inputs(document, n.id)
+            characters = {item["id"]: item for item in context if item["type"] == "character"}
+            for character_id, costume_id in n.character_costumes.items():
+                character = characters.get(character_id)
+                check(character and any(c["id"] == costume_id for c in character["costumes"]),
+                      "镜头人物服装引用不匹配，请先连接人物并选择其服装")
         if n.selected:
             asset(c,pid,n.selected,"video",n.id)
     for a in f.approvals:
         asset(c,pid,a,"image")
     for a in f.reviews:
         asset(c,pid,a,"video")
-    for e in f.edges:
-        check(e.source in nodes and e.target in nodes and e.source!=e.target, "连线端点无效")
     for cut in [f.cut,*f.versions]:
         for clip in cut.clips:
             a = asset(c,pid,clip.asset,"video",clip.shot)

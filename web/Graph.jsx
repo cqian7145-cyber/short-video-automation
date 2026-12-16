@@ -1,7 +1,7 @@
 import React,{useState,useEffect} from 'react'
 import {ReactFlow,ReactFlowProvider,Background,Controls,Handle,Position,applyNodeChanges,useReactFlow,NodeResizer} from '@xyflow/react'
 import {Plus,Copy,Trash2,ChevronDown,Network,Undo2,Redo2} from 'lucide-react'
-import {make,types,labels,edge,arrange} from './model'
+import {make,types,labels,edge,arrange,connectionIssue} from './model'
 
 function Card({data,selected}){
  const {n,src,job,choose}=data
@@ -12,12 +12,12 @@ function Card({data,selected}){
   {!n.folded&&(src?<img src={src}/>:n.type==='shot'&&<div className={'art art'+(Number(n.code.slice(1))%4)}><i/><b/></div>)}
   <strong>{n.title}</strong>
   {!n.folded&&<div className="small clamp">{n.type==='shot'?[n.fields.景别,n.fields.运镜,n.duration+' s'].filter(Boolean).join(' · '):Object.values(n.fields).filter(Boolean).join(' · ')||'双击编辑'}</div>}
-  {job&&<div className={'small '+job.state}>{job.state} {job.kind==='mock'?' · Mock':''}</div>}
+  {job&&<div className={'small '+job.state}>{job.state} {job.kind==='mock'?' · Mock':''}{job.input_stale?' · 输入已变更':''}</div>}
   <Handle type="source" position={Position.Right}/>
  </div>
 }
 const nodeTypes={film:Card}
-function Workspace({d,edit,active,select,assets,jobs,url,undo,redo,open}){
+function Workspace({d,edit,active,select,assets,jobs,url,undo,redo,open,system}){
  const rf=useReactFlow()
  const [kind,setKind]=useState('shot'),[rel,setRel]=useState('uses_reference'),[search,setSearch]=useState(''),[filter,setFilter]=useState('全部'),[menu,setMenu]=useState(null)
  const [nodes,setNodes]=useState([]),[edges,setEdges]=useState([])
@@ -74,7 +74,12 @@ function Workspace({d,edit,active,select,assets,jobs,url,undo,redo,open}){
   onNodeClick={(_,n)=>{select(n.id);setMenu(null)}} onNodeDoubleClick={(_,n)=>open(n.id)}
   onPaneClick={()=>setMenu(null)} onPaneContextMenu={e=>{e.preventDefault();setMenu({x:e.clientX,y:e.clientY})}}
   onNodeContextMenu={(e,n)=>{e.preventDefault();select(n.id);setNodes(prev=>prev.map(p=>({...p,selected:p.id===n.id})));setMenu({x:e.clientX,y:e.clientY})}}
-  onConnect={({source,target})=>{if(source!==target&&!d.edges.some(e=>e.source===source&&e.target===target&&e.label===rel))edit(v=>v.edges.push(edge(source,target,rel)))}}
+  onConnect={({source,target})=>{
+   const proposed=edge(source,target,rel)
+   const issue=connectionIssue(d,proposed,system.canvas_rules||{},system.canvas_reversible||[])
+   if(issue)throw Error(issue)
+   edit(v=>v.edges.push(proposed))
+  }}
   onEdgeDoubleClick={(_,link)=>edit(v=>v.edges=v.edges.filter(e=>e.id!==link.id))} deleteKeyCode={null}>
   <Background gap={22} color="#424951" size={1.15}/><Controls showInteractive={false}/>
  </ReactFlow></div>

@@ -134,7 +134,7 @@ function Studio(){
  <Page key={pid+tab} {...p}/>{['导演台','分镜'].includes(tab)&&<Inspector key={sel} {...p}/>}</main>
  <footer onClick={()=>dock(!panel)}><Activity/>任务队列　{jobs.length}　·　{jobs[0]?.state||'空闲'} <div className="grow"/>{system.worker===false?'后台队列未就绪　':''}{busy?'正在检查…':''} {(!system.ffmpeg||!system.ffprobe)&&'需要配置 FFmpeg / FFprobe'}　{d.aspect}　{d.fps} fps　{panel?'收起 ↓':'展开 ↑'}</footer>
  {panel&&<div className="dock"><div className="line"><h3>任务与运行记录</h3><button onClick={()=>dock(false)}><X/></button></div>
- {jobs.map(j=><div key={j.id} className="bar job"><small>{new Date(j.created*1000).toLocaleTimeString()}</small><b>{j.kind}　{j.payload.code}</b><span className={j.state}>{j.state}</span>{j.note}
+ {jobs.map(j=><div key={j.id} className="bar job"><small>{new Date(j.created*1000).toLocaleTimeString()}</small><b>{j.kind}　{j.payload.code}</b><span className={j.state}>{j.state}</span>{j.note}{j.input_stale&&<small>创作输入已变更 · 当前结果保留</small>}
  {['queued','checking','running'].includes(j.state)&&<button onClick={()=>control(j.id,'cancel')}>取消</button>}
  {['needs_reconcile','awaiting_asset'].includes(j.state)&&
    <strong>{j.state==='awaiting_asset'?'远端已生成，等待登记素材':'远端执行待核对，禁止重复提交'}</strong>}

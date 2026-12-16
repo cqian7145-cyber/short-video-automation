@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest'
-import {create,make,handoff,merge,move,seconds,arrange} from './model.js'
+import {create,make,handoff,merge,move,seconds,arrange,connectionIssue} from './model.js'
 
 describe('影片文档',()=>{
  it('示例有四个唯一镜头，所有边连接到现有节点',()=>{
@@ -29,5 +29,18 @@ describe('影片文档',()=>{
   const film=create(undefined,undefined,true)
   arrange(film)
   expect(new Set(film.nodes.map(n=>n.x+':'+n.y)).size).toBe(film.nodes.length)
+ })
+})
+
+describe('画布语义',()=>{
+ it('按后端规则检查错误类型、反向重复和循环',()=>{
+  const rules={uses_character:[['character','shot']],precedes:[['shot','shot']]}
+  const reversible=['uses_character']
+  const doc={nodes:[{id:'actor',type:'character'},{id:'a',type:'shot'},{id:'b',type:'shot'}],
+             edges:[{source:'actor',target:'a',label:'uses_character'},{source:'a',target:'b',label:'precedes'}]}
+  expect(connectionIssue(doc,{source:'b',target:'actor',label:'precedes'},rules,reversible)).toBe('这两类节点不支持此连线')
+  expect(connectionIssue(doc,{source:'a',target:'actor',label:'uses_character'},rules,reversible)).toBe('已存在相同语义的连线')
+  expect(connectionIssue(doc,{source:'b',target:'a',label:'precedes'},rules,reversible)).toBe('这条连线会产生依赖循环')
+  expect(connectionIssue(doc,{source:'actor',target:'b',label:'uses_character'},rules,reversible)).toBe('')
  })
 })

@@ -12,6 +12,8 @@ from pathlib import Path
 
 from .db import asset, check, path, reserved, PENDING_STATES, PENDING_PLACEHOLDERS
 from .processes import run_child
+from .capabilities import load_matching, combination_for
+from .canvas import creative_inputs, input_signature
 
 LOCK = threading.Lock()
 LOCK_PATH = Path.home() / "FilmStudio" / ".flow-process.lock"
@@ -136,6 +138,7 @@ def inspect_cli(tick=lambda: None):
             output = next((f for f in ("--out-file","--out" if mode=="t2i" else "--out-dir") if has(h,f)),None)
             if output and all(has(h,f) for f in flags):
                 data["modes"].append(dict(mode=mode,output=output,end=has(h,"--end-frame")))
+    data["registry_state"], data["capabilities"] = load_matching(data)
     CACHE = data
     return data
 
@@ -148,13 +151,25 @@ def refresh():
 
 
 def snapshot(c,pid,doc,shot,mode):
-    n = next((n for n in doc["nodes"] if n["id"]==shot and n["type"]=="shot"),None)
-    check(n,"请选择镜头")
-    context = [v for v in doc["nodes"] if v["type"]=="bible" or v["id"]==n["scene"] or
-               (v["type"] in ("character","location","prop") and any(
-                   {e["source"],e["target"]}=={shot,v["id"]} for e in doc["edges"]))]
-    prompt = "\n".join(v["title"]+" · "+"，".join(k+"="+s for k,s in v["fields"].items()
-                       if s and k not in ("模型","备注")) for v in [*context,n])
+    n, context, links = creative_inputs(doc, shot)
+    prompt_lines = [
+        node["title"]+" · "+"，".join(key+"="+value for key,value in node["fields"].items()
+                                     if value and key not in ("模型","备注"))
+        for node in [*context, n]
+    ]
+    references = []
+    for node in context:
+        variant_id = n.get("character_costumes", {}).get(node["id"]) if node["type"] == "character" else None
+        variant = next((item for item in node.get("costumes", []) if item["id"] == variant_id), None)
+        if variant:
+            prompt_lines.append(node["title"] + " · 服装：" + variant["title"] + " · " + variant["description"])
+        images = list(dict.fromkeys([*([node["frame"]] if node.get("frame") else []),
+                                     *node.get("reference_images", []),
+                                     *(variant["reference_images"] if variant else [])]))
+        references.append({"node_id": node["id"], "kind": node["type"], "asset_ids": images,
+                           "costume": variant_id, "identity_level": "L4" if node["type"] == "character" else None,
+                           "sent_as_model_reference": False})
+    prompt = "\n".join(prompt_lines)
     check(len(prompt)<=7000,"提示词过长，请精简到 7000 字符以内")
     frames = []
     if mode=="i2v":
@@ -168,6 +183,8 @@ def snapshot(c,pid,doc,shot,mode):
         check(not n["frame"] and not n["end"],"已设置关键帧，请用图生视频")
     return dict(shot=shot,code=n["code"],title=n["title"],prompt=prompt,mode=mode,
                 prompt_hash=hashlib.sha256(prompt.encode()).hexdigest(),frames=frames,
+                input_signature=input_signature(doc, n, context, links),
+                context_links=links, context_references=references,
                 duration=n["duration"],aspect=n["aspect"] or doc["aspect"],
                 model=n["fields"].get("模型",""),remote=doc["remote"],
                 profile=PROFILE or "CLI 默认",cap=doc["cap"] if mode!="t2i" else 0)
@@ -179,6 +196,7 @@ def capability_snapshot(payload, data):
         "host": data.get("host"),
         "profile": data.get("profile"),
         "mode": next((mode for mode in data.get("modes", []) if mode["mode"] == payload["mode"]), None),
+        "combination": combination_for(payload, data),
     }
 
 
@@ -195,8 +213,9 @@ def gate(c,pid,p,data,exclude=""):
                              AND state IN ({PENDING_PLACEHOLDERS}) LIMIT 1""",
                          (exclude, *PENDING_STATES)).fetchone()
     check(not pending, "有生成任务未结束或待核对")
+    verified = combination_for(p, data)
+    check(verified, "模型、模式、画幅、时长或参考帧组合没有已匹配的验证记录")
     if p["mode"]!="t2i":
-        check(p["duration"] in (4,6,8),"单镜头仅开放 4、6、8 秒")
         check(data["balance"] is not None and 0<p["cap"]<=data["balance"],"余额未知、余额不足或上限未设置")
         budget = json.loads(c.execute("SELECT doc FROM projects WHERE id=?",(pid,)).fetchone()[0])["budget"]
         check(reserved(c,pid)+(0 if exclude else p["cap"])<=budget,"超过项目预算")
