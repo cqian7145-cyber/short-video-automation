@@ -9,6 +9,9 @@ try {
         return
     }
     $record = Read-StudioPidFile -Path $pidFile
+    if ($record -and $record.PSObject.Properties['legacyPid'] -and (Test-LegacyStudioActive $record.legacyPid)) {
+        throw 'The active legacy Studio PID requires verified migration. Run .\migrate-legacy-studio.ps1 first.'
+    }
     if ($record) {
         Stop-StudioProcessTree -Identity $record.launcher
         Stop-StudioProcessTree -Identity $record.server

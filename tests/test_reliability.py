@@ -10,7 +10,7 @@ import pytest
 
 from studio import db, flow, media, worker
 from studio.api import app
-from studio.processes import run_child
+from studio.processes import diagnostics, run_child
 from test_studio import client, make
 
 
@@ -23,7 +23,9 @@ def configure_fake(monkeypatch, tmp_path, scenario):
     def inspect(tick=lambda: None):
         tick()
         data = dict(status="已认证", balance=40, models=["fixture-model"], version="test",
-                    modes=[dict(mode="t2v", output="--out-dir", end=False)])
+                    modes=[dict(mode="t2v", output="--out-dir")],
+                    capabilities={"fixture-model": {"t2v": dict(
+                        aspects=["16:9"], durations=[4], end_durations=[], reference_limit=0)}})
         monkeypatch.setattr(flow, "CACHE", data)
         return data
 
@@ -94,9 +96,27 @@ def test_fake_flow_confirms_once_and_preserves_unknown_charge(client, monkeypatc
     assert client.post(url, json={"charged": 3, "note": "已查账单"}).status_code == 200
     activity = client.get(path + "/activity").json()
     assert activity["reserved"] == 3
-    assert activity["jobs"][0]["state"] == "accounted"
+    assert activity["jobs"][0]["state"] == "needs_reconcile"
     assert activity["jobs"][0]["billing"]["state"] == "settled"
     assert client.post(url, json={"charged": 0, "note": "重复修改"}).status_code == 400
+
+    plan = {"kind": "t2v", "shot": "shot", "rev": 2}
+    blocked = client.post(path + "/plan", json=plan)
+    assert blocked.status_code == 400 and "待核对" in blocked.json()["detail"]
+    film = client.get(path).json()["doc"]
+    film["nodes"] = [node for node in film["nodes"] if node["type"] != "shot"]
+    blocked = client.put(path + "?rev=2", json=film)
+    assert blocked.status_code == 400 and "镜头不能移除" in blocked.json()["detail"]
+
+    monkeypatch.setattr(flow, "check_media_status", lambda *args: {"status": "running"})
+    assert client.post(path + f"/jobs/{ticket}/check-remote").status_code == 200
+    resolution = path + f"/jobs/{ticket}/resolve"
+    assert client.post(resolution, json={"note": "已核对"}).status_code == 400
+    monkeypatch.setattr(flow, "check_media_status", lambda *args: {"status": "failed"})
+    assert client.post(path + f"/jobs/{ticket}/check-remote").status_code == 200
+    job = wait_for(client, path, ticket, "remote_failed")
+    assert job["billing"]["charged"] == 3
+    assert client.put(path + "?rev=2", json=film).status_code == 200
 
 
 def test_restore_local_output_without_another_cli_call(client, monkeypatch, tmp_path):
@@ -154,7 +174,7 @@ def test_v1_migration_keeps_project_ids_and_unknown_reservations(tmp_path, monke
     db.init()
     with db.db(True) as conn:
         assert db.project(conn, "project")["id"] == "project"
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
         assert db.reserved(conn, "project") == 8
         assert conn.execute("SELECT COUNT(*) FROM credit_ledger").fetchone()[0] == 2
         with pytest.raises(ValueError):
@@ -232,3 +252,44 @@ def test_recovery_rejects_a_removed_target_shot(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="原镜头已移除"):
             worker.recover_download(conn, "project", "job")
         assert db.reserved(conn, "project") == 3
+
+
+def test_v2_migration_reopens_accounted_jobs_without_changing_charges(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "ROOT", tmp_path)
+    with sqlite3.connect(tmp_path / "studio.db") as c:
+        c.executescript((db.BASE / "001.sql").read_text(encoding="utf8"))
+        c.execute((db.BASE / "002_credit_ledger.sql").read_text(encoding="utf8"))
+        c.execute("INSERT INTO projects VALUES('project',1,'{}',0)")
+        for jid, kind, state in (("old", "flow_video", "accounted"), ("image", "flow_image", "succeeded")):
+            c.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)",
+                      (jid, "project", kind, state, '{"cap":8}', '{}', "", 1, 1))
+        c.execute("""INSERT INTO credit_ledger(job_id,cap,state,charged,settled_at,updated)
+                     VALUES('old',8,'settled',0,1,1)""")
+        c.execute("PRAGMA user_version=2")
+    db.init()
+    db.recover()
+    with db.db(True) as c:
+        assert db.one(c, "SELECT state FROM jobs WHERE id='old'")["state"] == "needs_reconcile"
+        assert db.one(c, "SELECT * FROM credit_ledger WHERE job_id='old'")["charged"] == 0
+        db.settle(c, "image", 1, "checked image quota")
+        assert db.one(c, "SELECT * FROM credit_ledger WHERE job_id='image'")["unit"] == "image_quota"
+        assert db.reserved(c, "project") == 0
+
+
+def test_subprocess_drains_stderr_and_kills_descendants_after_parent_exits(tmp_path):
+    marker = tmp_path / "descendant-survived"
+    child = "import pathlib,sys,time; time.sleep(1.5); pathlib.Path(sys.argv[1]).touch()"
+    parent = (
+        "import subprocess,sys; "
+        "subprocess.Popen([sys.executable,'-c',sys.argv[1],sys.argv[2]]); "
+        "sys.stderr.write('Invalid argument token=fixture-private-value'); "
+        "sys.stdout.write('x' * (1024*1024 + 10))"
+    )
+    result = run_child([sys.executable, "-c", parent, child, str(marker)], timeout=10)
+    assert result.exit_code == 0
+    assert result.truncated
+    diagnostic = diagnostics(result)
+    assert diagnostic["stderr"]["categories"] == ["invalid_argument"]
+    assert "fixture-private-value" not in str(diagnostic)
+    time.sleep(1.7)
+    assert not marker.exists()

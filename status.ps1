@@ -1,9 +1,20 @@
+param([ValidateRange(1, 65535)][int]$Port = 8000)
+
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'scripts\studio-process.ps1')
 
 $record = Read-StudioPidFile -Path (Join-Path $PSScriptRoot 'studio.pid')
-if (-not $record) {
-    Write-Host 'Studio has no active PID record for this checkout.'
+if (-not $record -or $record.PSObject.Properties['legacyPid']) {
+    if ($record) {
+        Write-Host "Legacy Studio PID: $($record.legacyPid). Use .\migrate-legacy-studio.ps1 to adopt a verified instance."
+    } else {
+        Write-Host 'Studio has no active PID record for this checkout.'
+    }
+    $health = Get-StudioReportedHealth -Port $Port
+    if ($health) {
+        Write-Host "A Studio health endpoint responded at http://127.0.0.1:$Port. Checkout ownership is unverified."
+        [pscustomobject]@{ ProcessId = $health.pid; WorkerHealthy = $health.worker } | Format-List
+    }
     return
 }
 $server = Find-StudioOwnedProcess -Identity $record.server

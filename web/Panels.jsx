@@ -1,6 +1,6 @@
 import React,{useState,useRef} from 'react'
 import {ArrowUp,ArrowDown,Trash2,Upload,Play,Plus} from 'lucide-react'
-import {types,templates,edge,make,move,merge,seconds,handoff,download,create} from './model'
+import {types,templates,id,edge,make,move,merge,seconds,handoff,download,create} from './model'
 
 export function Select({value,on,options,label,empty}){
  return <label>{label}<select value={value??''} onChange={e=>on(e.target.value)}>{empty&&<option value="">{empty}</option>}{options.map(o=>Array.isArray(o)?<option key={o[0]} value={o[0]}>{o[1]}</option>:<option key={o}>{o}</option>)}</select></label>
@@ -12,30 +12,47 @@ export function Inspector({d,active:n,edit,assets,plan,system,go,url,jobs}){
  if(!n)return <aside>在画布或分镜中选择一个节点</aside>
  const update=fn=>edit(v=>fn(v.nodes.find(a=>a.id===n.id),v))
  const images=assets.filter(a=>a.kind==='image').map(a=>[a.id,a.name+' · '+a.id.slice(0,5)])
- const modes=system.flow.modes.map(m=>m.mode)
  const model=n.fields.模型
- const flowOK=system.flow.enabled&&system.flow.status==='已认证'&&system.flow.models.includes(model)&&d.remote
+ const flowOK=system.flow.enabled&&system.flow.status==='已认证'&&d.remote
+ const matrix=system.flow.capabilities?.[model]||{}
  const video=n.frame?'i2v':'t2v'
- const ready=flowOK&&modes.includes(video)&&(!n.frame||d.approvals.includes(n.frame))&&d.cap>0
+ const aspect=n.aspect||d.aspect
+ function supports(mode){
+  const rules=matrix[mode]
+  if(!flowOK||!rules?.aspects.includes(aspect))return false
+  if(['t2i','i2i'].includes(mode))return true
+  const durations=mode==='i2v'&&n.end?rules.end_durations:rules.durations
+  return d.cap>0&&durations.includes(n.duration)&&(!n.frame||d.approvals.includes(n.frame))&&
+         (!n.end||d.approvals.includes(n.end))
+ }
  const shot=n.type==='shot'
  return <aside>
  <div className="line"><b>{types[n.type]}属性</b><small>{n.code}</small></div>
  <input aria-label="节点名" className="title" value={n.title} onChange={e=>update((a,v)=>{a.title=e.target.value;if(a.type==='project')v.title=a.title})}/>
  {shot&&<>
- <Select label="所属场景" value={n.scene} options={d.nodes.filter(a=>a.type==='scene').map(a=>[a.id,a.title])} on={val=>update((a,v)=>{a.scene=val;v.edges=v.edges.filter(e=>!(e.target===a.id&&e.label==='contains'));v.edges.push(edge(val,a.id,'contains'))})}/>
+ <Select label="所属场景" value={n.scene} options={d.nodes.filter(a=>a.type==='scene').map(a=>[a.id,a.title])} on={val=>update((a,v)=>{a.scene=val;v.edges=v.edges.filter(e=>!(e.target===a.id&&['contains','derived_from'].includes(e.label)&&v.nodes.find(n=>n.id===e.source)?.type==='scene'));v.edges.push(edge(val,a.id,'contains'))})}/>
  <div className="row"><Num label="秒" value={n.duration} min={1} max={30} on={x=>update(a=>a.duration=x)}/><Select label="比例" value={n.aspect} empty={'项目 '+d.aspect} options={['16:9','9:16']} on={val=>update(a=>a.aspect=val||null)}/></div>
  </>}
  {Object.entries(n.fields).filter(([k])=>k!=='模型').map(([k,v])=><label key={k}>{k}<textarea rows={k==='正文'?8:k==='提示词'?4:v.length>18?3:1} value={v} onChange={e=>update(a=>a.fields[k]=e.target.value)}/></label>)}
- {['shot','prop','character','location','keyframe'].includes(n.type)&&<>
+ {['shot','prop','character','wardrobe','scene','location','keyframe'].includes(n.type)&&<>
  <Select value={n.frame} empty="未设置" options={images} label={shot?'首帧':'参考图'} on={val=>update(a=>a.frame=val||null)}/>
  {n.frame&&<img src={url(n.frame)}/>}
  </>}
+ {['shot','prop','character','wardrobe','scene','location'].includes(n.type)&&<>
+ <Select label="添加已审核参考图" value="" empty="请选择素材" options={images.filter(([aid])=>d.approvals.includes(aid)&&!(n.references||[]).includes(aid))}
+   on={aid=>{if(aid)update(a=>a.references=[...(a.references||[]),aid])}}/>
+ {(n.references||[]).map(aid=><div className="row" key={aid}><small>{images.find(asset=>asset[0]===aid)?.[1]||aid}</small>
+ <button onClick={()=>update(a=>a.references=a.references.filter(ref=>ref!==aid))}>移除</button></div>)}
+ </>}
+ {n.type==='character'&&<label>Flow 人物实体 ID（待账户验证）<input value={n.flow_character||''} onChange={e=>update(a=>a.flow_character=e.target.value||null)}/></label>}
  {shot&&<>
  <Select value={n.end} empty="可选" options={images} label="尾帧" on={val=>update(a=>a.end=val||null)}/>
  <button onClick={()=>go('资产')}>导入 / 审核关键帧</button>
- <Select label="CLI 报告的模型" empty="请选择模型" options={system.flow.models} value={model} on={val=>update(a=>a.fields.模型=val)}/>
- {!ready&&<small>真实生成需启用 Flow，验证 CLI 能力、模型、项目 ID、积分上限并审核所用帧。可在设置中检查。</small>}
- <div className="row"><button disabled={!flowOK||!modes.includes('t2i')} onClick={()=>plan('t2i')}>生成图片</button><button disabled={!ready} onClick={()=>plan(video)}>视频预检</button></div>
+ <Select label="CLI 验证的模型" empty="请选择模型" options={model&&!system.flow.models.includes(model)?[model,...system.flow.models]:system.flow.models} value={model} on={val=>update(a=>a.fields.模型=val)}/>
+ <small>账户侧组合待验证。模型参数见设置。</small>
+ <div className="row"><button disabled={!supports('t2i')} onClick={()=>plan('t2i')}>文生图</button><button disabled={!supports('i2i')} onClick={()=>plan('i2i')}>参考图生图</button></div>
+ <div className="row"><button disabled={!supports(video)||!!(n.end&&!n.frame)} onClick={()=>plan(video)}>{n.frame?'首帧生视频':'文生视频'}</button>
+ <button disabled={!!(n.frame||n.end)||!supports('r2v')} onClick={()=>plan('r2v')}>参考图生视频</button></div>
  <button className="primary" disabled={!system.ffmpeg||!system.ffprobe} onClick={()=>plan('mock')}><Play/>模拟生成 · 0 积分</button>
  <button onClick={()=>go('选片')}>查看候选版本</button>
  </>}
@@ -67,6 +84,7 @@ export function Project({d,edit,list,switchTo,addProject,reserved}){
  <label>Flow Project ID<input value={d.remote} onChange={e=>patch('remote',e.target.value)}/></label>
  <div className="row"><Num label="总预算" value={d.budget} on={x=>patch('budget',x)}/><Num label="单镜上限" value={d.cap} on={x=>patch('cap',x)}/></div>
  <p>按视频上限预留 {reserved} 积分 · 可分配 {Math.max(0,d.budget-reserved)} 积分。实际账单以 Flow 为准。</p></div>
+ {d.archived_edges?.length>0&&<details><summary>迁移时归档的无效连线 · {d.archived_edges.length} 条</summary><pre>{JSON.stringify(d.archived_edges,null,2)}</pre></details>}
  <h3>创作文件</h3><div className="bar">
  <button onClick={()=>download('visual-bible.md',bibleMD)}>视觉规范</button>
  <button onClick={()=>download('agent-context.md','# '+d.title+'\n\n'+bibleMD+'\n\n'+handoff(d).shots.map(x=>Object.values(x).join(' · ')).join('\n\n'))}>交接 MD</button>
@@ -87,7 +105,7 @@ export function Board({d,edit,select,active,open,go,url,jobs}){
   const job=jobs.find(j=>j.payload.shot===n.id)
   return <div key={n.id} className={'shotrow '+(active?.id===n.id?'on':'')} onClick={()=>select(n.id)}>
   {n.frame?<img src={url(n.frame)}/>:<div className={'art art'+(i%4+1)}><i/><b/></div>}
-  <div className="grow"><small>{n.code} · {n.duration}s · {n.fields.景别}　{n.fields.运镜}</small><h3>{n.title}</h3>{n.fields.动作}<small className={job?.state}>{n.selected?'已选片':job?.state||'草稿'}</small></div>
+  <div className="grow"><small>{n.code} · {n.duration}s · {n.fields.景别}　{n.fields.运镜}</small><h3>{n.title}</h3>{n.fields.动作}<small className={job?.state}>{n.selected?'已选片':job?.state||'草稿'}</small>{job?.stale&&<small>生成输入已更新</small>}</div>
   {[i-1,i+1].map(j=><button key={j} disabled={!all[j]} onClick={()=>edit(v=>move(v.nodes,v.nodes.findIndex(x=>x.id===n.id),v.nodes.findIndex(x=>x.id===all[j].id)))}>{j<i?<ArrowUp/>:<ArrowDown/>}</button>)}
   <button onClick={()=>go('选片')}>选片</button></div>})}</div>)}</section>
 }
@@ -111,13 +129,14 @@ function Take({a,p}){
  const rate=fn=>edit(v=>fn(v.reviews[a.id]??={scores:{},note:''}))
  function pick(send){
   edit(v=>{v.nodes.find(n=>n.id===a.shot).selected=a.id
-  if(send)v.cut.clips.push({shot:a.shot,asset:a.id,start:0,end:a.meta.duration,fade:false})})
+  if(send)v.cut.clips.push({id:id(),shot:a.shot,asset:a.id,start:0,end:a.meta.duration,fade:false})})
   if(send)go('剪辑')
  }
  return <div className="panel"><video controls muted loop ref={player} src={url(a.id)}/>
  <div className="line"><h3>{a.name}</h3><small>{a.meta.width}×{a.meta.height} · {a.meta.duration.toFixed(2)}s</small></div>
  <div className="bar"><button onClick={()=>pick(false)}>{active.selected===a.id?'✓ 已选用':'选用'}</button><button className="primary" onClick={()=>pick(true)}>选用并加入时间线</button>
  <button onClick={()=>plan('extract',{aid:a.id,at:player.current.currentTime})}>提取当前帧</button></div>
+ {job?.stale&&<small>此 Take 使用的是旧版生成输入。</small>}
  <details><summary>提示词、模型与费用快照</summary><pre>{JSON.stringify(job||{source:'本地导入'},null,2)}</pre></details>
  <div className="scores">{['人物一致','动作自然','运镜质量','空间关系','画面质量','叙事适配'].map(k=><Select key={k} label={k} options={[1,2,3,4,5]} empty="未评" value={review.scores[k]} on={x=>rate(r=>{if(x)r.scores[k]=+x;else delete r.scores[k]})}/>)}</div>
  <textarea value={review.note} placeholder="记下穿帮、光影或动作问题…" onChange={e=>rate(r=>r.note=e.target.value)}/></div>
@@ -140,8 +159,8 @@ export function Timeline(p){
  <button disabled={!clips.length||!system.ffmpeg} onClick={()=>plan('export',{preset:'代理'})}>渲染预览</button>
  <button onClick={()=>edit(v=>{v.versions.unshift(structuredClone(v.cut));v.versions.length=Math.min(v.versions.length,20)})}>保存剪辑版本</button></div></div>
  {proxy&&<details open><summary>上一次代理预览 · 修改后请重新渲染</summary><video controls style={{maxHeight:300}} src={url(proxy.id)}/></details>}
- <div className="strip">{clips.map((c,i)=><button key={i} draggable onDragStart={()=>setDrag(i)} onDragEnd={()=>setDrag(null)} onDragOver={e=>e.preventDefault()} onDrop={()=>{if(drag!==null)update(t=>move(t.clips,drag,i))}} style={{flexGrow:c.end-c.start}}>{d.nodes.find(n=>n.id===c.shot)?.code} · {(c.end-c.start).toFixed(1)}s</button>)}</div>
- {clips.map((c,i)=><div className="shotrow" key={i+c.asset}>
+ <div className="strip">{clips.map((c,i)=><button key={c.id} draggable onDragStart={()=>setDrag(i)} onDragEnd={()=>setDrag(null)} onDragOver={e=>e.preventDefault()} onDrop={()=>{if(drag!==null)update(t=>move(t.clips,drag,i))}} style={{flexGrow:c.end-c.start}}>{d.nodes.find(n=>n.id===c.shot)?.code} · {(c.end-c.start).toFixed(1)}s</button>)}</div>
+ {clips.map((c,i)=><div className="shotrow" key={c.id}>
  <video src={url(c.asset)} controls muted/><b>{d.nodes.find(n=>n.id===c.shot)?.title}</b>
  <Num label="入点" value={c.start} step={.01} on={x=>update(t=>t.clips[i].start=x)}/>
  <Num label="出点" value={c.end} step={.01} on={x=>update(t=>t.clips[i].end=x)}/>
@@ -180,7 +199,10 @@ export function Settings({system,refresh}){
  <p>素材目录　{system.root}</p><p>FFmpeg　{system.ffmpeg?'可用':'缺失'}　 FFprobe　{system.ffprobe?'可用':'缺失'}</p>
  <p>CLI　{f.version||'未确认'}　{f.profile}　{f.status}　主机 {f.host||'未知'}</p><p>余额　{f.balance??'未知'}　{f.checked&&new Date(f.checked*1000).toLocaleString()}</p>
  <p>命令族　{f.commands?.join(' / ')||'待验证'}</p>
- <p>参数检查通过　{f.modes.map(m=>m.mode).join(' / ')||'无'}</p><p>模型清单　{f.models.join(' / ')||'未获取'}</p>
+ <p>能力来源：CLI 帮助与模型目录。账户侧待验证。</p>
+ {Object.entries(f.capabilities||{}).map(([model,modes])=><details key={model}><summary>{model}</summary>
+ {Object.entries(modes).map(([mode,rules])=><p key={mode}>{mode} · {rules.aspects.join(' / ')}{rules.durations.length?' · '+rules.durations.join(' / ')+' 秒':''}
+ {rules.end_durations.length?' · 首尾帧 '+rules.end_durations.join(' / ')+' 秒':''}{rules.reference_limit?' · 最多 '+rules.reference_limit+' 张参考图':''}</p>)}</details>)}
  <button onClick={refresh}>重新进行只读检测</button></div>
  <p>真实生成{f.enabled?'已启用':'已关闭'}。修改项目目录的 .env 后重启。未确认的模型和命令保持禁用。若无法使用 CLI，可在 Flow 手动生成后导入视频。</p>
  <p>画布操作　拖动画布平移，滚轮缩放，Shift 框选。拖动节点端口连线，双击连线移除。右键打开节点操作。场景折叠后隐藏下属镜头。</p></section>

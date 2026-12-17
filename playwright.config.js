@@ -12,7 +12,11 @@ const baseURL = 'http://127.0.0.1:'+port
 export default defineConfig({
  testDir:'tests',
  workers:1,
- use:{browserName:'chromium',baseURL},
+ use:{
+  browserName:'chromium',
+  baseURL,
+  launchOptions:process.env.STUDIO_E2E_CHROMIUM?{executablePath:process.env.STUDIO_E2E_CHROMIUM}:undefined
+ },
  webServer:{
   command:(process.env.STUDIO_PYTHON || 'python')+' -m uvicorn studio.api:app --host 127.0.0.1 --port '+port,
   url:baseURL+'/api/system',

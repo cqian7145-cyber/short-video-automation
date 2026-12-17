@@ -33,12 +33,7 @@ function Read-StudioPidFile {
     $raw = (Get-Content -LiteralPath $Path -Raw -Encoding UTF8).Trim()
     $legacyPid = 0
     if ([int]::TryParse($raw, [ref]$legacyPid) -and $legacyPid -gt 0) {
-        # The old script recorded no process identity. Never stop a reused PID.
-        $legacyProcess = Get-CimInstance Win32_Process -Filter "ProcessId=$legacyPid" -ErrorAction Stop
-        if ($legacyProcess -and $legacyProcess.CommandLine -match 'uvicorn\s+studio\.api:app') {
-            throw "Legacy PID file refers to an active Studio process ($legacyPid). Close that Studio instance first."
-        }
-        return
+        return [pscustomobject]@{ legacyPid = $legacyPid; launcher = $null; server = $null }
     }
     try {
         $parsed = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
@@ -65,4 +60,24 @@ function Stop-StudioProcessTree {
     if (Find-StudioOwnedProcess -Identity $Identity) {
         throw "Studio process $($process.Id) has not exited. PID file retained."
     }
+}
+
+
+function Get-StudioReportedHealth {
+    param([int]$Port)
+    try {
+        $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/system" -TimeoutSec 3
+        if ($health.PSObject.Properties['worker'] -and $health.PSObject.Properties['flow'] -and $health.PSObject.Properties['root']) {
+            return $health
+        }
+    } catch {
+        return
+    }
+}
+
+function Test-LegacyStudioActive {
+    param([int]$LegacyPid)
+    if (-not (Get-Process -Id $LegacyPid -ErrorAction SilentlyContinue)) { return $false }
+    $legacy = Get-CimInstance Win32_Process -Filter "ProcessId=$LegacyPid" -ErrorAction SilentlyContinue
+    return (-not $legacy -or -not $legacy.CommandLine -or $legacy.CommandLine -match 'uvicorn\s+studio\.api:app')
 }

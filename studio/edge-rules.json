@@ -1,0 +1,14 @@
+{
+  "contains": [["project", ["script", "bible", "scene", "character", "wardrobe", "location", "prop", "timeline"]], ["scene", ["shot"]]],
+  "derived_from": [["script", ["scene", "bible", "shot"]], ["scene", ["shot"]]],
+  "uses_character": [["shot", ["character"]], ["scene", ["character"]]],
+  "uses_location": [["shot", ["location"]], ["scene", ["location"]]],
+  "uses_prop": [["shot", ["prop"]], ["scene", ["prop"]]],
+  "uses_visual_bible": [["scene", ["bible"]], ["shot", ["bible"]], ["character", ["bible"]], ["wardrobe", ["bible"]], ["location", ["bible"]], ["prop", ["bible"]], ["keyframe", ["bible"]]],
+  "uses_reference": [["generation", ["keyframe"]], ["shot", ["keyframe"]], ["character", ["keyframe"]], ["wardrobe", ["keyframe"]], ["location", ["keyframe"]], ["prop", ["keyframe"]], ["scene", ["keyframe"]]],
+  "wears": [["character", ["wardrobe"]], ["shot", ["wardrobe"]]],
+  "generates": [["shot", ["generation", "keyframe"]], ["generation", ["keyframe", "take"]]],
+  "selected_take": [["shot", ["take"]]],
+  "placed_on_timeline": [["take", ["timeline"]], ["shot", ["timeline"]], ["audio", ["timeline"]], ["timeline", ["export"]]],
+  "precedes": [["shot", ["shot"]], ["scene", ["scene"]]]
+}

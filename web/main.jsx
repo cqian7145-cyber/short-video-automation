@@ -93,19 +93,25 @@ function Studio(){
   await api('p/'+pid+'/confirm/'+token+'?accept=true',{})
   dock(true);await poll(pid)
  }
- async function upload(file){
+ async function upload(file,recovery){
   await flush()
   const fd=new FormData();fd.append('file',file)
-  await api('p/'+pid+'/upload'+(active?.type==='shot'?'?shot='+active.id:''),fd)
+  await api('p/'+pid+'/upload'+(recovery?'?recovery='+recovery:active?.type==='shot'?'?shot='+active.id:''),fd)
   await poll(pid)
  }
- async function control(id,action){
-  if(!confirm(action==='cancel'?'停止本地任务？已提交的 Flow 任务仍可能收费。':'已在 Flow 账户核实该任务的最终费用？该操作会解除锁定。'))return
-  await api('p/'+pid+'/jobs/'+id+'/'+action,{})
+ async function cancelJob(id){
+  if(!confirm('停止本地任务？已提交的 Flow 任务仍可能收费。'))return
+  await api('p/'+pid+'/jobs/'+id+'/cancel',{})
   await poll(pid)
  }
- async function settleJob(id){
-  const entry=prompt('填写在 Flow 账单中核对的实际扣费。没有扣费时填 0。')
+ async function resolveJob(id){
+  const note=prompt('确认远端任务已终止或已取回素材，并填写核对依据。关闭后可提交新任务，账本仍保留核对记录。')
+  if(note===null)return
+  await api('p/'+pid+'/jobs/'+id+'/resolve',{note})
+  await poll(pid)
+ }
+ async function settleJob(id,unit){
+  const entry=prompt('填写在 Flow 核对的实际'+unit+'用量。确认没有消耗时填 0。')
   if(entry===null)return
   if(!/^\d{1,7}$/.test(entry.trim()))throw Error('请输入非负整数积分')
   const note=prompt('填写账单核对依据')
@@ -124,8 +130,8 @@ function Studio(){
  const toast=error&&<div className="toast">{error}<button onClick={()=>warn('')}><X/></button></div>
  if(!d||!system)return <main>映序 · 正在打开本地项目…{toast}</main>
  const Page=pages[tab][1]
- const p={d,edit,list,switchTo,addProject,assets,jobs,reserved:activity.reserved,active,select,go,plan,url,system,upload,undo,redo,open:id=>{select(id);go('分镜')},refresh:async()=>{await api('refresh',{});await poll(pid)}}
- const t=ticket?.preview
+ const p={d,edit,showError:fail,list,switchTo,addProject,assets,jobs,reserved:activity.reserved,active,select,go,plan,url,system,upload,undo,redo,open:id=>{select(id);go('分镜')},refresh:async()=>{await api('refresh',{});await poll(pid)}}
+ const t=ticket?.preview,image=t&&['t2i','i2i'].includes(t.mode)
  return <>
  <header><div className="brand"><Clapperboard/>映序</div><button className="bare" onClick={()=>go('项目')}>{d.title}</button><small>{state}</small><div className="grow"/>
  <button className="bare" onClick={()=>go('设置')}>Flow · {system.flow.status}　{system.flow.balance??'—'} 积分</button>
@@ -135,24 +141,26 @@ function Studio(){
  <footer onClick={()=>dock(!panel)}><Activity/>任务队列　{jobs.length}　·　{jobs[0]?.state||'空闲'} <div className="grow"/>{system.worker===false?'后台队列未就绪　':''}{busy?'正在检查…':''} {(!system.ffmpeg||!system.ffprobe)&&'需要配置 FFmpeg / FFprobe'}　{d.aspect}　{d.fps} fps　{panel?'收起 ↓':'展开 ↑'}</footer>
  {panel&&<div className="dock"><div className="line"><h3>任务与运行记录</h3><button onClick={()=>dock(false)}><X/></button></div>
  {jobs.map(j=><div key={j.id} className="bar job"><small>{new Date(j.created*1000).toLocaleTimeString()}</small><b>{j.kind}　{j.payload.code}</b><span className={j.state}>{j.state}</span>{j.note}
- {['queued','checking','running'].includes(j.state)&&<button onClick={()=>control(j.id,'cancel')}>取消</button>}
- {j.state==='needs_reconcile'&&<><strong>请先核对 Flow 媒体和账单，勿重复提交</strong><button onClick={()=>control(j.id,'clear')}>确认未扣费</button><button onClick={()=>control(j.id,'account')}>保留预算占用</button></>}
- {j.billing?.state==='unknown'&&['succeeded','needs_reconcile','accounted'].includes(j.state)&&
-   <button onClick={()=>settleJob(j.id)}>登记实际扣费</button>}
- {j.billing?.state==='settled'&&<small>人工核对 {j.billing.charged} 积分</small>}
- {['needs_reconcile','accounted'].includes(j.state)&&j.result.media_id&&
-   <button onClick={()=>checkRemote(j.id)}>只读核对 Flow</button>}
+ {['queued','checking','running'].includes(j.state)&&<button onClick={()=>cancelJob(j.id)}>取消</button>}
+ {j.state==='needs_reconcile'&&<><strong>远端任务待核对</strong><button disabled={j.result.remote_check?.status==='running'} onClick={()=>resolveJob(j.id)}>人工关闭恢复</button></>}
+ {j.billing&&<small>{j.billing.unit==='image_quota'?'图片额度':'视频积分'} · {j.billing.state}{j.billing.charged!==null?' · 已核对 '+j.billing.charged:''}</small>}
+ {j.billing?.state==='unknown'&&<button onClick={()=>settleJob(j.id,j.billing.unit==='image_quota'?'图片额度':'视频积分')}>登记实际用量</button>}
+ {j.state==='needs_reconcile'&&j.result.media_id&&<button onClick={()=>checkRemote(j.id)}>只读核对 Flow</button>}
  {j.result.remote_check&&<small>Flow 状态 {j.result.remote_check.status}</small>}
- {['needs_reconcile','accounted'].includes(j.state)&&j.result.outcome==='completed'&&
-   <button onClick={()=>restoreJob(j.id)}>恢复本地素材</button>}
+ {j.state==='needs_reconcile'&&(j.result.outcome==='completed'||j.result.remote_check?.status==='generated')&&
+   <><button onClick={()=>restoreJob(j.id)}>恢复本地素材</button>
+   <label className="button">导入已取回素材<input type="file" hidden accept={j.kind==='flow_image'?'image/*':'video/*'}
+    onChange={e=>{const file=e.target.files[0];e.target.value='';if(file)upload(file,j.id)}}/></label></>}
+ {j.stale&&<small>生成输入已更新</small>}
  {j.result.asset&&<button onClick={()=>{if(j.payload.shot)select(j.payload.shot);go(j.kind==='export'?'交付':['flow_image','extract'].includes(j.kind)?'资产':'选片');dock(false)}}>查看结果</button>}
  <details><summary>记录</summary><pre>{JSON.stringify(j,null,2)}</pre></details></div>)}
  <details><summary>本地审计事件</summary>{activity.events.map((x,i)=><p key={i}>{new Date(x.ts*1000).toLocaleString()}　{x.action}　{x.detail}</p>)}</details></div>}
  {t&&<div className="shade"><div role="dialog" className="dialog">
- <h2>{t.mode==='t2i'?'将使用 Flow 图片额度':'将消耗 Flow 视频积分'}</h2>
- <h3>{t.code} · {t.title}　{t.model}　{t.aspect}　{t.mode==='t2i'?'静帧':t.duration+' 秒'}</h3>
- <p>{t.profile} / {t.remote}　余额 {t.balance??'未知'}　{t.mode!=='t2i'&&'本次上限 '+t.cap}</p>
- <div className="row">{t.frames.map(f=><img key={f.id} src={url(f.id)} style={{width:150}}/>)}</div>
+ <h2>{image?'将使用 Flow 图片额度':'将消耗 Flow 视频积分'}</h2>
+ <h3>{t.code} · {t.title}　{t.model}　{t.aspect}　{image?'静帧':t.duration+' 秒'}</h3>
+ <p>{t.profile} / {t.remote}　余额 {t.balance??'未知'}　{!image&&'本次上限 '+t.cap}</p>
+ <div className="row">{[...t.frames,...(t.references||[])].map(f=><img key={f.id} src={url(f.id)} style={{width:150}}/>)}</div>
+ {(t.anchors||[]).map(anchor=><p key={anchor.character}>{d.nodes.find(n=>n.id===anchor.character)?.title} · {anchor.level} · {anchor.reason}</p>)}
  <pre>{t.prompt}</pre><p>提交后取消仍可能收费。超时将锁定生成，需手动核对。确认在两分钟后失效。</p>
  <div className="bar"><button onClick={()=>setTicket(null)}>返回</button><button className="primary" onClick={commit}>确认提交一个镜头</button></div></div></div>}
  {toast}</>

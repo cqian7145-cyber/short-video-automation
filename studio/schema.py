@@ -1,7 +1,9 @@
+from collections import defaultdict, deque
+import json
 from typing import Literal, Annotated
 from pydantic import BaseModel, Field, ConfigDict
 
-from .db import check, asset
+from .db import BASE, check, asset, uid
 
 ID = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 Aspect = Literal["16:9", "9:16"]
@@ -14,7 +16,7 @@ class Model(BaseModel):
 
 class Node(Model):
     id: ID
-    type: Literal["project","script","bible","scene","shot","character","location","prop",
+    type: Literal["project","script","bible","scene","shot","character","location","prop","wardrobe",
                   "keyframe","generation","take","audio","timeline","export"]
     title: str
     x: float
@@ -29,6 +31,8 @@ class Node(Model):
     end: ID | None = None
     selected: ID | None = None
     aspect: Aspect | None = None
+    references: list[ID] = Field(default_factory=list, max_length=16)
+    flow_character: ID | None = None
 
 
 class Edge(Model):
@@ -37,10 +41,11 @@ class Edge(Model):
     target: ID
     label: Literal["contains","derived_from","uses_character","uses_location","uses_prop",
                    "uses_visual_bible","uses_reference","generates","selected_take",
-                   "placed_on_timeline","precedes"]
+                   "placed_on_timeline","precedes","wears"]
 
 
 class Clip(Model):
+    id: ID = Field(default_factory=uid)
     shot: ID
     asset: ID
     start: Seconds
@@ -80,11 +85,77 @@ class Film(Model):
     remote: str = Field("",pattern=r"^[a-zA-Z0-9_-]{0,128}$")
     nodes: list[Node] = Field(max_length=600)
     edges: list[Edge] = Field(max_length=3000)
+    archived_edges: list[Edge] = Field(default_factory=list, max_length=3000)
     viewport: dict[str,float] = {}
     approvals: list[ID] = []
     reviews: dict[ID,Review] = {}
     cut: Cut
     versions: list[Cut] = Field(default_factory=list, max_length=20)
+
+
+EDGE_RULES = json.loads((BASE / "edge-rules.json").read_text(encoding="utf8"))
+CONTEXT_EDGES = {"uses_character", "uses_location", "uses_prop", "uses_visual_bible",
+                 "uses_reference", "wears"}
+
+
+def edge_dependency(edge):
+    source, target = edge["source"], edge["target"]
+    return (target, source) if edge["label"] in CONTEXT_EDGES else (source, target)
+
+
+def validate_edges(nodes, edges):
+    seen, ids = set(), set()
+    children = defaultdict(set)
+    parents = dict.fromkeys(nodes, 0)
+    for edge in edges:
+        source, target, label = edge["source"], edge["target"], edge["label"]
+        check(source in nodes and target in nodes and source != target, "连线端点无效")
+        check(any(nodes[source]["type"] == parent and nodes[target]["type"] in targets
+                  for parent, targets in EDGE_RULES[label]), f"连线类型与节点不匹配：{label}")
+        key = (source, target, label)
+        check(key not in seen and edge["id"] not in ids, "重复连线")
+        seen.add(key)
+        ids.add(edge["id"])
+        before, after = edge_dependency(edge)
+        if after not in children[before]:
+            children[before].add(after)
+            parents[after] += 1
+        if nodes[source]["type"] == "scene" and nodes[target]["type"] == "shot":
+            check(nodes[target].get("scene") == source, "画布连线与镜头所属场景不一致")
+    ready = deque(node for node, count in parents.items() if count == 0)
+    visited = 0
+    while ready:
+        node = ready.popleft()
+        visited += 1
+        for child in children[node]:
+            parents[child] -= 1
+            if not parents[child]:
+                ready.append(child)
+    check(visited == len(nodes), "画布连线形成依赖循环")
+
+
+def migrate_film(doc):
+    """Keep historical invalid links available in the document without using them."""
+    nodes = {node["id"]: node for node in doc.get("nodes", [])}
+    valid, archived = [], []
+    edges = doc.get("edges", [])
+    if edges:
+        try:
+            validate_edges(nodes, edges)
+        except ValueError:
+            for edge in edges:
+                try:
+                    validate_edges(nodes, [*valid, edge])
+                except ValueError:
+                    archived.append(edge)
+                else:
+                    valid.append(edge)
+            doc["edges"] = valid
+            doc["archived_edges"] = [*doc.get("archived_edges", []), *archived]
+    for cut in [doc.get("cut", {}), *doc.get("versions", [])]:
+        for clip in cut.get("clips", []):
+            clip.setdefault("id", uid())
+    return len(archived)
 
 
 def validate(c, pid, f):
@@ -99,7 +170,11 @@ def validate(c, pid, f):
             codes.add(n.code)
         if n.type=="shot":
             check(n.scene in nodes and nodes[n.scene].type=="scene", "镜头必须归属场景")
-        for a in (n.frame,n.end):
+        check(not n.flow_character or n.type == "character", "Flow 人物 ID 只能绑定人物节点")
+        check(not n.references or n.type in {"character", "wardrobe", "scene", "location", "prop", "shot"},
+              "该节点不能设置参考图组")
+        check(len(n.references) == len(set(n.references)), "参考图不能重复")
+        for a in (n.frame, n.end, *n.references):
             if a:
                 asset(c,pid,a,"image")
         if n.selected:
@@ -108,9 +183,10 @@ def validate(c, pid, f):
         asset(c,pid,a,"image")
     for a in f.reviews:
         asset(c,pid,a,"video")
-    for e in f.edges:
-        check(e.source in nodes and e.target in nodes and e.source!=e.target, "连线端点无效")
+    validate_edges({node.id: node.model_dump() for node in f.nodes},
+                   [edge.model_dump() for edge in f.edges])
     for cut in [f.cut,*f.versions]:
+        check(len({clip.id for clip in cut.clips}) == len(cut.clips), "重复剪辑 ID")
         for clip in cut.clips:
             a = asset(c,pid,clip.asset,"video",clip.shot)
             check(clip.shot in nodes and nodes[clip.shot].type=="shot", "请先移除引用该镜头的剪辑")

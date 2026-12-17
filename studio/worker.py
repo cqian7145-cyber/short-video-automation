@@ -4,8 +4,8 @@ import threading
 import time
 
 from . import flow, media
-from .db import db, path, check, one, project, transition, recover, merge_receipt, credit_value
-from .processes import ChildCancelled, run_child
+from .db import db, path, check, one, project, transition, recover, merge_receipt, credit_value, dump
+from .processes import ChildCancelled, diagnostics, run_child
 
 STOP = threading.Event()
 PROGRESS_LOCK = threading.Lock()
@@ -69,7 +69,8 @@ def record_cli_response(jid, response):
         outcome = "completed"
     with db(True) as c:
         merge_receipt(c, jid, dict(outcome=outcome, exit_code=response.exit_code,
-                                  media_id=media_id, quoted=quoted, charged=charged))
+                                  media_id=media_id, quoted=quoted, charged=charged,
+                                  diagnostics=diagnostics(response)))
     check(outcome == "completed", {
         "cli_exit": "CLI 返回错误，生成与费用待核对",
         "invalid_response": "CLI 没有返回可识别的 JSON，生成与费用待核对",
@@ -82,23 +83,36 @@ def register_download(c, pid, jid, kind, payload, file):
     typ = "video" if kind in {"flow_video", "mock"} else ("export" if kind == "export" else "image")
     aid = media.register(c, pid, file, kind + " · " + payload.get("code", jid[:8]),
                          typ, payload.get("shot"), jid)
+    if kind == "extract" and payload.get("source_take"):
+        row = one(c, "SELECT meta FROM assets WHERE id=?", aid)
+        meta = json.loads(row["meta"])
+        meta["source_take"] = payload["source_take"]
+        c.execute("UPDATE assets SET meta=? WHERE id=?", (dump(meta), aid))
     return aid
 
 
-def recover_download(c, pid, jid):
+def recoverable_job(c, pid, jid):
     row = one(c, "SELECT * FROM jobs WHERE id=? AND pid=?", jid, pid)
-    check(row["state"] in {"needs_reconcile", "accounted"} and row["kind"] in {"flow_video", "flow_image"},
+    check(row["state"] == "needs_reconcile" and row["kind"] in {"flow_video", "flow_image"},
           "此任务没有待恢复的 Flow 素材")
     receipt = json.loads(row["result"])
-    check(receipt.get("outcome") == "completed", "没有已保存的 CLI 完成凭证，请到 Flow 手动核对并导入")
+    check(receipt.get("outcome") == "completed"
+          or receipt.get("remote_check", {}).get("status") == "generated",
+          "没有已保存的完成凭证，请在 Flow 核对")
     kind = row["kind"]
     payload = json.loads(row["payload"])
     nodes = project(c, pid)["doc"]["nodes"]
     check(any(node["id"] == payload.get("shot") and node["type"] == "shot" for node in nodes),
           "任务原镜头已移除，请手动导入素材")
-    file = select_download(path(pid, "jobs", jid), "video" if kind == "flow_video" else "image")
+    return kind, payload
+
+
+def recover_download(c, pid, jid, file=None):
+    kind, payload = recoverable_job(c, pid, jid)
+    if file is None:
+        file = select_download(path(pid, "jobs", jid), "video" if kind == "flow_video" else "image")
     aid = register_download(c, pid, jid, kind, payload, file)
-    transition(c, jid, "succeeded", "已重新登记本地素材；保留费用记录", {"asset": aid})
+    transition(c, jid, "succeeded", "已登记恢复素材；费用单独核对", {"asset": aid})
     return aid
 
 
@@ -130,7 +144,7 @@ def work():
         if real:
             record_cli_response(jid, response)
         else:
-            result["exit_code"] = response.exit_code
+            result.update(exit_code=response.exit_code, diagnostics=diagnostics(response))
             check(response.exit_code == 0, "本地处理失败，请检查素材和 FFmpeg 配置")
 
     try:

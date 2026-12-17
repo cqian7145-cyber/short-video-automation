@@ -48,6 +48,9 @@ try {
     Push-Location -LiteralPath $root
     $locationPushed = $true
     $previous = Read-StudioPidFile -Path $pidFile
+    if ($previous -and $previous.PSObject.Properties['legacyPid'] -and (Test-LegacyStudioActive $previous.legacyPid)) {
+        throw 'Active legacy Studio PID. Run .\status.ps1 and .\migrate-legacy-studio.ps1 before restarting.'
+    }
     if ($previous -and ((Find-StudioOwnedProcess $previous.launcher) -or (Find-StudioOwnedProcess $previous.server))) {
         throw 'Studio is already running. Use .\stop.ps1 before restarting.'
     }

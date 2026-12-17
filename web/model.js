@@ -1,10 +1,37 @@
+import edgeRules from '../studio/edge-rules.json'
+
 export const id=()=>crypto.randomUUID()
-export const types={project:'项目',script:'剧本',bible:'视觉规范',scene:'场景',shot:'镜头',character:'人物',location:'空间',prop:'道具',keyframe:'关键帧',generation:'生成',take:'选片',audio:'声音',timeline:'剪辑',export:'交付'}
-export const labels=['contains','derived_from','uses_character','uses_location','uses_prop','uses_visual_bible','uses_reference','generates','selected_take','placed_on_timeline','precedes']
+export const types={project:'项目',script:'剧本',bible:'视觉规范',scene:'场景',shot:'镜头',character:'人物',wardrobe:'服装',location:'空间',prop:'道具',keyframe:'关键帧',generation:'生成',take:'选片',audio:'声音',timeline:'剪辑',export:'交付'}
+export const labels=Object.keys(edgeRules)
+const referenceLabels=new Set(['uses_character','uses_location','uses_prop','uses_visual_bible','uses_reference','wears'])
+export function linkError(d,source,target,label){
+ const nodes=new Map(d.nodes.map(node=>[node.id,node]))
+ const from=nodes.get(source),to=nodes.get(target)
+ if(!from||!to||source===target)return '连线端点无效'
+ if(!edgeRules[label]?.some(([parent,targets])=>parent===from.type&&targets.includes(to.type)))return '连线类型与节点不匹配'
+ if(from.type==='scene'&&to.type==='shot'&&to.scene!==source)return '请先在镜头属性中调整所属场景'
+ if(d.edges.some(link=>link.source===source&&link.target===target&&link.label===label))return '重复连线'
+ const paths=new Map()
+ for(const link of [...d.edges,{source,target,label}]){
+  const [before,after]=referenceLabels.has(link.label)?[link.target,link.source]:[link.source,link.target]
+  if(!paths.has(before))paths.set(before,[])
+  paths.get(before).push(after)
+ }
+ const [before,after]=referenceLabels.has(label)?[target,source]:[source,target]
+ const pending=[after],seen=new Set()
+ while(pending.length){
+  const node=pending.pop()
+  if(node===before)return '画布连线形成依赖循环'
+  if(seen.has(node))continue
+  seen.add(node)
+  pending.push(...(paths.get(node)||[]))
+ }
+ return ''
+}
 export const fields={
  script:['正文'], bible:['时代与地域','人物与服装','空间','色彩与材质','摄影','全局禁用'],
  scene:['叙事','时间','天气','环境'],shot:['叙事','类型','景别','焦段','主体','动作','运镜','环境','光线','构图','提示词','避免','连续性','模型'],
- character:['身份','面部与体态','服装','连续性'],location:['地点','光线'],prop:['细节']
+ character:['身份','面部与体态','服装','连续性'],wardrobe:['款式','材质','连续性'],location:['地点','光线'],prop:['细节']
 }
 export const templates=['诗词 MV','古风叙事短片','品牌宣传片','产品广告','空白项目']
 export function make(type,x,y,doc){
@@ -40,7 +67,7 @@ export function create(title='临江仙 · 晏几道',template=templates[0],demo
 export function seconds(cut){return cut.clips.reduce((sum,c,i)=>sum+c.end-c.start-(i&&c.fade?0.4:0),0)}
 export function move(list,i,j){if(i>=0&&i<list.length&&j>=0&&j<list.length)list.splice(j,0,...list.splice(i,1))}
 export function arrange(d){
- const rank={project:0,script:0,bible:0,scene:1,character:1,location:1,prop:1,shot:2,keyframe:3,generation:4,take:5,audio:5,timeline:6,export:7},rows={}
+ const rank={project:0,script:0,bible:0,scene:1,character:1,wardrobe:1,location:1,prop:1,shot:2,keyframe:3,generation:4,take:5,audio:5,timeline:6,export:7},rows={}
  for(const n of d.nodes){
   const col=rank[n.type]
   n.x=col*296;n.y=(rows[col]||0)*264;rows[col]=(rows[col]||0)+1

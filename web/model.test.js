@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest'
-import {create,make,handoff,merge,move,seconds,arrange} from './model.js'
+import {create,make,handoff,merge,move,seconds,arrange,linkError} from './model.js'
 
 describe('影片文档',()=>{
  it('示例有四个唯一镜头，所有边连接到现有节点',()=>{
@@ -30,4 +30,16 @@ describe('影片文档',()=>{
   arrange(film)
   expect(new Set(film.nodes.map(n=>n.x+':'+n.y)).size).toBe(film.nodes.length)
  })
+})
+
+
+it('保存前检查画布连线方向、重复和循环',()=>{
+ const first={id:'first',type:'shot'}
+ const second={id:'second',type:'shot'}
+ const character={id:'lead',type:'character'}
+ const d={nodes:[first,second,character],edges:[{source:'first',target:'second',label:'precedes'}]}
+ expect(linkError(d,'first','lead','uses_character')).toBe('')
+ expect(linkError(d,'lead','first','uses_character')).toContain('不匹配')
+ expect(linkError(d,'first','second','precedes')).toContain('重复')
+ expect(linkError(d,'second','first','precedes')).toContain('循环')
 })

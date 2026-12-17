@@ -1,7 +1,7 @@
 import React,{useState,useEffect} from 'react'
 import {ReactFlow,ReactFlowProvider,Background,Controls,Handle,Position,applyNodeChanges,useReactFlow,NodeResizer} from '@xyflow/react'
 import {Plus,Copy,Trash2,ChevronDown,Network,Undo2,Redo2} from 'lucide-react'
-import {make,types,labels,edge,arrange} from './model'
+import {make,types,labels,edge,arrange,linkError} from './model'
 
 function Card({data,selected}){
  const {n,src,job,choose}=data
@@ -12,12 +12,12 @@ function Card({data,selected}){
   {!n.folded&&(src?<img src={src}/>:n.type==='shot'&&<div className={'art art'+(Number(n.code.slice(1))%4)}><i/><b/></div>)}
   <strong>{n.title}</strong>
   {!n.folded&&<div className="small clamp">{n.type==='shot'?[n.fields.景别,n.fields.运镜,n.duration+' s'].filter(Boolean).join(' · '):Object.values(n.fields).filter(Boolean).join(' · ')||'双击编辑'}</div>}
-  {job&&<div className={'small '+job.state}>{job.state} {job.kind==='mock'?' · Mock':''}</div>}
+  {job&&<div className={'small '+job.state}>{job.stale?'输入已更新 · ':''}{job.state} {job.kind==='mock'?' · Mock':''}</div>}
   <Handle type="source" position={Position.Right}/>
  </div>
 }
 const nodeTypes={film:Card}
-function Workspace({d,edit,active,select,assets,jobs,url,undo,redo,open}){
+function Workspace({d,edit,active,select,assets,jobs,url,undo,redo,open,showError}){
  const rf=useReactFlow()
  const [kind,setKind]=useState('shot'),[rel,setRel]=useState('uses_reference'),[search,setSearch]=useState(''),[filter,setFilter]=useState('全部'),[menu,setMenu]=useState(null)
  const [nodes,setNodes]=useState([]),[edges,setEdges]=useState([])
@@ -40,7 +40,7 @@ function Workspace({d,edit,active,select,assets,jobs,url,undo,redo,open}){
   const bounds=document.querySelector('.react-flow').getBoundingClientRect()
   const pos=rf.screenToFlowPosition(menu?{x:menu.x,y:menu.y}:{x:bounds.left+bounds.width/2-90,y:bounds.top+bounds.height/2-50})
   const item=make(t,pos.x,pos.y,d)
-  if(copy){Object.assign(item,{title:active.title+' 副本',fields:{...active.fields},frame:active.frame,x:active.x+40,y:active.y+80,duration:active.duration})}
+  if(copy){Object.assign(item,{title:active.title+' 副本',fields:{...active.fields},frame:active.frame,x:active.x+40,y:active.y+80,duration:active.duration,references:[...(active.references||[])]})}
   if(t==='shot'&&active?.type==='scene')item.scene=active.id
   edit(v=>{v.nodes.push(item);if(item.scene)v.edges.push(edge(item.scene,item.id,'contains'))})
   select(item.id);setMenu(null)
@@ -49,7 +49,7 @@ function Workspace({d,edit,active,select,assets,jobs,url,undo,redo,open}){
  function remove(){
   const targets=nodes.filter(n=>n.selected).map(n=>n.id)
   const ids=new Set(targets.length?targets:[active?.id])
-  if(d.nodes.some(n=>ids.has(n.id)&&(!removable(n)||assets.some(a=>a.shot===n.id)||d.nodes.some(m=>m.scene===n.id))))throw Error('项目核心节点、有素材的镜头及非空场景不能删除')
+  if(d.nodes.some(n=>ids.has(n.id)&&(!removable(n)||assets.some(a=>a.shot===n.id)||jobs.some(j=>j.payload.shot===n.id&&["queued","checking","running","stopping","needs_reconcile"].includes(j.state))||d.nodes.some(m=>m.scene===n.id))))throw Error('项目核心节点、有素材或待处理任务的镜头及非空场景不能删除')
   if(!confirm('删除选中节点及关联的连线？'))return
   edit(v=>{v.nodes=v.nodes.filter(n=>!ids.has(n.id));v.edges=v.edges.filter(e=>!ids.has(e.source)&&!ids.has(e.target))})
   select(null);setMenu(null)
@@ -74,7 +74,7 @@ function Workspace({d,edit,active,select,assets,jobs,url,undo,redo,open}){
   onNodeClick={(_,n)=>{select(n.id);setMenu(null)}} onNodeDoubleClick={(_,n)=>open(n.id)}
   onPaneClick={()=>setMenu(null)} onPaneContextMenu={e=>{e.preventDefault();setMenu({x:e.clientX,y:e.clientY})}}
   onNodeContextMenu={(e,n)=>{e.preventDefault();select(n.id);setNodes(prev=>prev.map(p=>({...p,selected:p.id===n.id})));setMenu({x:e.clientX,y:e.clientY})}}
-  onConnect={({source,target})=>{if(source!==target&&!d.edges.some(e=>e.source===source&&e.target===target&&e.label===rel))edit(v=>v.edges.push(edge(source,target,rel)))}}
+  onConnect={({source,target})=>{const error=linkError(d,source,target,rel);if(error)showError(error);else edit(v=>v.edges.push(edge(source,target,rel)))}}
   onEdgeDoubleClick={(_,link)=>edit(v=>v.edges=v.edges.filter(e=>e.id!==link.id))} deleteKeyCode={null}>
   <Background gap={22} color="#424951" size={1.15}/><Controls showInteractive={false}/>
  </ReactFlow></div>

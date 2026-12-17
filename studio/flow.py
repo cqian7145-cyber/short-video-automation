@@ -10,8 +10,12 @@ from contextlib import contextmanager
 import time
 from pathlib import Path
 
-from .db import asset, check, path, reserved
+from .db import asset, check, path, reserved, OPEN_JOB_STATES
 from .processes import run_child
+from .flow_capabilities import build_mode, choices, option
+from .schema import CONTEXT_EDGES
+
+IMAGE_MODES = {"t2i", "i2i"}
 
 LOCK = threading.Lock()
 LOCK_PATH = Path.home() / "FilmStudio" / ".flow-process.lock"
@@ -22,7 +26,8 @@ BIN = os.getenv("GFLOW_BIN") or shutil.which("gflow-cli") or shutil.which("gflow
     (str(p) for folder in [HOME / ".venv/Scripts", HOME, Path.home()/".local/bin"]
      for name in ("gflow-cli.exe","gflow.exe") if (p:=folder/name).is_file()), None)
 SAFE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,95}$")
-CACHE = {"status":"检测中","models":[],"balance":None,"modes":[],"enabled":ENABLED}
+CACHE = {"status": "待检测" if BIN else "未发现 CLI", "models": [], "balance": None,
+         "modes": [], "capabilities": {}, "enabled": ENABLED}
 
 
 @contextmanager
@@ -47,13 +52,17 @@ def claim_cli():
         LOCK.release()
 
 
-def call(*args):
+def call_result(*args):
     try:
-        result = run_child([BIN, *args], timeout=12)
-        if result.exit_code == 0 and not result.truncated:
-            return re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+        return run_child([BIN, *args], timeout=12)
     except (OSError, TimeoutError, subprocess.TimeoutExpired):
-        pass
+        return None
+
+
+def call(*args):
+    result = call_result(*args)
+    if result and result.exit_code == 0 and not result.truncated:
+        return re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
     return ""
 
 
@@ -92,7 +101,7 @@ def inspect_cli(tick=lambda: None):
         return call(*args)
 
     data = dict(status="未发现 CLI",models=[],balance=None,modes=[],enabled=ENABLED,
-                profile=PROFILE or "CLI 默认",version=None,host=None,checked=time.time(),commands=[])
+                profile=PROFILE or "CLI 默认",version=None,host=None,checked=time.time(),commands=[], capabilities={})
     if BIN:
         top = probe("--help")
         version = probe("--version")
@@ -105,37 +114,53 @@ def inspect_cli(tick=lambda: None):
             if not has(h,"--json"):
                 return {}
             opts = ["--json"]
-            if PROFILE and parts[0]!="models":
-                if not has(h,"--profile"):
-                    return {}
-                opts += ["--profile",PROFILE]
+            if PROFILE and option(h, "--profile"):
+                opts += ["--profile", PROFILE]
+            elif PROFILE and parts[0] != "models":
+                return {}
             return decode(probe(*parts,*opts))
         auth = read("auth","status")
+        auth_help = probe("auth", "status", "--help")
+        verified_by_exit = False
+        if not auth and "Exits 0 when the session is verified" in auth_help:
+            opts = ["--profile", PROFILE] if PROFILE and option(auth_help, "--profile") else []
+            if opts or not PROFILE:
+                result = call_result("auth", "status", *opts)
+                verified_by_exit = result is not None and result.exit_code == 0
         credits = read("credits","user")
         models = read("models","list")
         ok = first(auth,("authenticated","logged_in","valid","signed_in","is_authenticated"),
                    lambda x: type(x) is bool)
-        data["status"] = "已认证" if ok else ("未登录" if ok is False else "认证待核实")
-        data["host"] = first(auth,("host","flow_host"),lambda x:x in ("flow.google.com","labs.google"))
+        data["status"] = "已认证" if ok or verified_by_exit else ("未登录" if ok is False else "认证待核实")
+        data["host"] = first([auth, credits], ("host", "flow_host"),
+                             lambda x: x in ("flow.google.com", "labs.google", "labs.google/fx"))
         data["balance"] = first(credits,("credits","balance","remaining","availableCredits",
             "remaining_credits","credits_remaining","available_credits"),lambda x:type(x) is int and x>=0)
-        data["models"] = sorted(set(v for v in items(models,("alias","id","key","model","name"))
-                                    if isinstance(v,str) and SAFE.fullmatch(v)))
+        if not isinstance(models, dict):
+            models = {}
         for family in ("image","video","movie","character"):
             if family in top and probe(family,"--help"):
                 data["commands"].append(family)
-        for mode in ("t2i","t2v","i2v"):
-            h = probe("image" if mode=="t2i" else "video",mode,"--help")
+        for mode in ("t2i", "i2i", "t2v", "i2v", "r2v"):
+            image = mode in IMAGE_MODES
+            h = probe("image" if image else "video", mode, "--help")
             flags = ["--project","--aspect","--model","--json"]
             if PROFILE:
                 flags.append("--profile")
-            if mode!="t2i":
+            if not image:
                 flags += ["--duration","--max-credits"]
             if mode=="i2v":
                 flags.append("--initial-frame")
-            output = next((f for f in ("--out-file","--out" if mode=="t2i" else "--out-dir") if has(h,f)),None)
-            if output and all(has(h,f) for f in flags):
-                data["modes"].append(dict(mode=mode,output=output,end=has(h,"--end-frame")))
+            if mode in {"r2v", "i2i"}:
+                flags.append("--ref")
+            output = next((flag for flag in ("--out-file", "--out" if image else "--out-dir")
+                           if option(h, flag)), None)
+            if output and all(option(h, flag) for flag in flags):
+                data["modes"].append(dict(mode=mode, output=output, force_flow="flow" in
+                                          choices(h, "--provider")))
+                for model, rules in build_mode(mode, h, models, SAFE).items():
+                    data["capabilities"].setdefault(model, {})[mode] = rules
+        data["models"] = sorted(data["capabilities"])
     CACHE = data
     return data
 
@@ -147,30 +172,101 @@ def refresh():
         return inspect_cli()
 
 
-def snapshot(c,pid,doc,shot,mode):
-    n = next((n for n in doc["nodes"] if n["id"]==shot and n["type"]=="shot"),None)
-    check(n,"请选择镜头")
-    context = [v for v in doc["nodes"] if v["type"]=="bible" or v["id"]==n["scene"] or
-               (v["type"] in ("character","location","prop") and any(
-                   {e["source"],e["target"]}=={shot,v["id"]} for e in doc["edges"]))]
-    prompt = "\n".join(v["title"]+" · "+"，".join(k+"="+s for k,s in v["fields"].items()
-                       if s and k not in ("模型","备注")) for v in [*context,n])
-    check(len(prompt)<=7000,"提示词过长，请精简到 7000 字符以内")
+def snapshot(c, pid, doc, shot, mode):
+    nodes = {node["id"]: node for node in doc["nodes"]}
+    n = nodes.get(shot)
+    check(n and n["type"] == "shot", "请选择镜头")
+    bible = next(v["id"] for v in nodes.values() if v["type"] == "bible")
+    scope = dict.fromkeys([bible, n["scene"], shot])
+    dependencies = {}
+    wardrobes = {}
+    for edge in doc["edges"]:
+        if edge["source"] == shot and edge["label"] == "generates" and nodes[edge["target"]]["type"] == "generation":
+            scope[edge["target"]] = None
+        if edge["label"] in CONTEXT_EDGES:
+            dependencies.setdefault(edge["source"], []).append(edge["target"])
+        if edge["label"] == "wears":
+            wardrobes.setdefault(edge["source"], set()).add(edge["target"])
+    shot_wardrobes = wardrobes.get(shot, set())
+    pending = list(scope)
+    for source in pending:
+        for target in dependencies.get(source, []):
+            available = wardrobes.get(source, set())
+            if nodes[source]["type"] == "character" and target in available:
+                if shot_wardrobes and target not in shot_wardrobes or not shot_wardrobes and len(available) > 1:
+                    continue
+            if target not in scope:
+                scope[target] = None
+                pending.append(target)
+    context = [v for v in nodes.values() if v["id"] in scope and v["id"] != shot]
+    prompt = "\n".join(v["title"] + " · " + "，".join(k + "=" + value for k, value in v["fields"].items()
+                       if value and k not in ("模型", "备注")) for v in [*context, n])
+    check(len(prompt) <= 7000, "提示词过长，请精简到 7000 字符以内")
+
+    def image_snapshot(aid):
+        a = asset(c, pid, aid, "image")
+        return dict(id=aid, path=a["path"], sha256=a["meta"]["sha256"],
+                    source_take=a["meta"].get("source_take"))
+
+    approved = set(doc["approvals"])
     frames = []
-    if mode=="i2v":
-        check(n["frame"],"图生视频需要首帧")
-        for aid in (n["frame"],n["end"]):
+    if mode == "i2v":
+        check(n["frame"], "图生视频需要首帧")
+        for aid in (n["frame"], n["end"]):
             if aid:
-                check(aid in doc["approvals"],"首尾帧须先在资产库批准")
-                a = asset(c,pid,aid,"image")
-                frames.append(dict(id=aid,path=a["path"],sha256=a["meta"]["sha256"]))
-    elif mode=="t2v":
-        check(not n["frame"] and not n["end"],"已设置关键帧，请用图生视频")
-    return dict(shot=shot,code=n["code"],title=n["title"],prompt=prompt,mode=mode,
-                prompt_hash=hashlib.sha256(prompt.encode()).hexdigest(),frames=frames,
-                duration=n["duration"],aspect=n["aspect"] or doc["aspect"],
-                model=n["fields"].get("模型",""),remote=doc["remote"],
-                profile=PROFILE or "CLI 默认",cap=doc["cap"] if mode!="t2i" else 0)
+                check(aid in approved, "首尾帧须先在资产库批准")
+                frames.append(image_snapshot(aid))
+    elif mode in {"t2v", "r2v"}:
+        check(not n["frame"] and not n["end"], "已设置关键帧，请用图生视频")
+
+    references = {}
+    owners = {}
+    for node in [*context, n]:
+        ids = list(node.get("references", []))
+        if node["type"] not in {"shot", "bible"} and node.get("frame"):
+            ids.insert(0, node["frame"])
+        for aid in dict.fromkeys(ids):
+            owners.setdefault(node["id"], set()).add(aid)
+            if aid in approved and aid not in references:
+                references[aid] = image_snapshot(aid)
+    # Usable reference jobs explicitly choose i2i/r2v. Frame interpolation has its own inputs.
+    sent = list(references.values()) if mode in {"i2i", "r2v"} else frames
+    if mode in {"i2i", "r2v"}:
+        check(sent, "请先给镜头或关联节点绑定已审核的参考图")
+    selected_takes = {node.get("selected") for node in nodes.values() if node["type"] == "shot"}
+    anchors = []
+    for character in (node for node in context if node["type"] == "character"):
+        character_wardrobes = wardrobes.get(character["id"], set())
+        chosen_wardrobes = character_wardrobes & shot_wardrobes if shot_wardrobes else (
+            character_wardrobes if len(character_wardrobes) == 1 else set())
+        anchored_nodes = {character["id"], *chosen_wardrobes,
+                          *(target for target in dependencies.get(character["id"], [])
+                            if nodes[target]["type"] == "keyframe")}
+        source_ids = {aid for key in anchored_nodes for aid in owners.get(key, ())}
+        used = [ref for ref in sent if ref["id"] in source_ids
+                and (not ref["source_take"] or ref["source_take"] in selected_takes)]
+        level = "L2" if any(not ref["source_take"] for ref in used) else "L3" if used else "L4"
+        reason = "Flow 人物实体的账户能力待验证" if character.get("flow_character") else "未绑定可核验的 Flow 人物实体"
+        if not used:
+            reason += "；本次未发送该人物的审核参考图"
+        if len(character_wardrobes) > 1 and not chosen_wardrobes:
+            reason += "；镜头未选择人物的服装版本"
+        anchors.append(dict(character=character["id"], level=level, wardrobes=sorted(chosen_wardrobes),
+                            assets=[ref["id"] for ref in used], reason=reason))
+    return dict(shot=shot, code=n["code"], title=n["title"], prompt=prompt, mode=mode,
+                prompt_hash=hashlib.sha256(prompt.encode()).hexdigest(), frames=frames,
+                references=list(references.values()) if mode in {"i2i", "r2v"} else [],
+                dependencies=list(scope), anchors=anchors, duration=n["duration"],
+                aspect=n.get("aspect") or doc["aspect"], model=n["fields"].get("模型", ""),
+                remote=doc["remote"], profile=PROFILE or "CLI 默认",
+                cap=doc["cap"] if mode not in IMAGE_MODES else 0)
+
+
+def inputs_hash(payload):
+    relevant = {key: payload[key] for key in
+                ("shot", "prompt", "mode", "frames", "references", "anchors",
+                 "dependencies", "duration", "aspect", "model")}
+    return hashlib.sha256(json.dumps(relevant, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 def capability_snapshot(payload, data):
@@ -179,6 +275,7 @@ def capability_snapshot(payload, data):
         "host": data.get("host"),
         "profile": data.get("profile"),
         "mode": next((mode for mode in data.get("modes", []) if mode["mode"] == payload["mode"]), None),
+        "model_rules": data.get("capabilities", {}).get(payload["model"], {}).get(payload["mode"]),
     }
 
 
@@ -188,14 +285,19 @@ def gate(c,pid,p,data,exclude=""):
     if "contract" in p:
         check(p["contract"] == capability_snapshot(p, data), "Flow CLI 会话或能力发生变化，请重新预检")
     check(p["remote"] and not p["remote"].startswith("-"),"请在项目页填写已有 Flow Project ID")
-    check(p["model"] in data["models"],"模型未在 CLI 清单中找到")
-    mode = next((m for m in data["modes"] if m["mode"]==p["mode"]),None)
-    check(mode and (len(p["frames"])<2 or mode["end"]),"当前 CLI 缺少所需参数或首尾帧支持")
-    check(not c.execute("""SELECT 1 FROM jobs WHERE id!=? AND kind LIKE 'flow_%'
-          AND state IN ('queued','checking','running','stopping','needs_reconcile')""",(exclude,)).fetchone(),
+    check(p["model"] in data["models"], "模型未在已验证的 CLI 模型清单中找到")
+    contract = capability_snapshot(p, data)
+    mode, rules = contract["mode"], contract["model_rules"]
+    check(mode and rules, "当前 CLI 未验证该模型和生成模式的组合")
+    check(p["aspect"] in rules["aspects"], "当前模式未验证支持该画幅")
+    check(len(p.get("references", [])) <= rules["reference_limit"], "参考图数量超过当前模型上限")
+    if p["mode"] not in IMAGE_MODES:
+        check(p["duration"] in (rules["end_durations"] if len(p["frames"]) == 2 else rules["durations"]),
+              "当前 CLI 未验证该模型、时长和首尾帧的组合")
+    check(not c.execute(f"""SELECT 1 FROM jobs WHERE id!=? AND kind IN ('flow_image','flow_video')
+          AND state IN {OPEN_JOB_STATES}""",(exclude,)).fetchone(),
           "有生成任务未结束或待核对")
-    if p["mode"]!="t2i":
-        check(p["duration"] in (4,6,8),"单镜头仅开放 4、6、8 秒")
+    if p["mode"] not in IMAGE_MODES:
         check(data["balance"] is not None and 0<p["cap"]<=data["balance"],"余额未知、余额不足或上限未设置")
         budget = json.loads(c.execute("SELECT doc FROM projects WHERE id=?",(pid,)).fetchone()[0])["budget"]
         check(reserved(c,pid)+(0 if exclude else p["cap"])<=budget,"超过项目预算")
@@ -203,17 +305,22 @@ def gate(c,pid,p,data,exclude=""):
 
 
 def command(p,mode,folder):
-    image = p["mode"]=="t2i"
+    image = p["mode"] in IMAGE_MODES
     dest = folder / ("frame.png" if image else "take.mp4") if mode["output"]=="--out-file" else folder
     args = [BIN,"image" if image else "video",p["mode"],p["prompt"],"--project",p["remote"],
             "--model",p["model"],"--aspect",p["aspect"],mode["output"],str(dest),"--json"]
     if PROFILE:
         args.extend(["--profile",PROFILE])
+    if image and mode.get("force_flow"):
+        args.extend(["--provider", "flow"])
     if not image:
         args.extend(["--duration",str(p["duration"]),"--max-credits",str(p["cap"])])
-    for key,f in zip(("--initial-frame","--end-frame"),p["frames"]):
+    files = [*zip(("--initial-frame", "--end-frame"), p["frames"]),
+             *(("--ref", ref) for ref in p.get("references", []))]
+    for key, f in files:
         file = path(f["path"])
-        check(hashlib.sha256(file.read_bytes()).hexdigest()==f["sha256"],"参考图已变化")
+        with file.open("rb") as source:
+            check(hashlib.file_digest(source, "sha256").hexdigest() == f["sha256"], "参考图已变化")
         args.extend([key,str(file)])
     check(not p["prompt"].lstrip().startswith("-"),"标题不能以选项开头")
     return args
@@ -229,9 +336,11 @@ def check_media_status(media_id, original_profile):
         check(all(has(help_text, flag) for flag in ("--check", "--output", "--profile")),
               "当前 CLI 未验证支持指定 Profile 的远程只读核对")
         reply = decode(call("data", "media", media_id, "--check", "--output", "json", "--profile", PROFILE))
-    status = first(reply, ("flow_status", "generation_status", "status"),
-                   lambda value: isinstance(value, str))
+    provider_status = first(reply, ("flow_status", "generation_status"), lambda value: isinstance(value, str))
+    status = provider_status or first(reply, ("status",), lambda value: isinstance(value, str))
     normalized = status.strip().lower().replace(" ", "_") if status else "unknown"
     if normalized not in {"generated", "running", "failed", "not_found"}:
+        normalized = "unknown"
+    if normalized in {"generated", "failed"} and not provider_status:
         normalized = "unknown"
     return {"status": normalized, "checked_at": time.time()}
